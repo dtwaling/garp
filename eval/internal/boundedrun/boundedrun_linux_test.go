@@ -625,26 +625,51 @@ func TestRunBinaryDigest(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// A relative PATH directory has both a harness executable and an entry decoy.
+	for _, dir := range []string{base, target} {
+		if err := os.Symlink(dir, filepath.Join(dir, "tools")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	empty := t.TempDir()
 	t.Chdir(base)
-	t.Setenv("PATH", target+":"+os.Getenv("PATH"))
+	normalPath := os.Getenv("PATH")
 	rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
-	for _, tt := range []struct{ name, binary, dir, want string }{
-		{"relative_other_dir", "./tool", target, "target-copy"},
-		{"relative_relative_dir", "./tool", "target", "target-copy"},
-		{"relative_default_dir", "./tool", "", "cwd-copy"},
-		{"absolute_other_dir", filepath.Join(base, "tool"), target, "cwd-copy"},
-		{"path_lookup", "tool", base, "target-copy"},
+	for _, tt := range []struct {
+		name, binary, dir, want, path string
+		errDot                        bool
+	}{
+		{"relative_other_dir", "./tool", target, "target-copy", target, false},
+		{"relative_relative_dir", "./tool", "target", "target-copy", target, false},
+		{"relative_default_dir", "./tool", "", "cwd-copy", target, false},
+		{"absolute_other_dir", filepath.Join(base, "tool"), target, "cwd-copy", target, false},
+		{"path_lookup", "tool", base, "target-copy", target, false},
+		{"relative_path_decoy", "tool", target, "cwd-copy", "tools", false},
+		{"relative_path_missing_decoy", "tool", empty, "cwd-copy", "tools", false},
+		{"relative_path_errdot", "tool", target, "", "tools", true},
+		{"explicit_tools_relative", "tools/tool", target, "target-copy", "tools", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("PATH", tt.path+":"+normalPath)
+			t.Setenv("GODEBUG", "execerrdot=0")
+			if tt.errDot {
+				t.Setenv("GODEBUG", "")
+			}
+			res, err := rn.Run(context.Background(), Spec{Binary: tt.binary, Dir: tt.dir})
+			if tt.errDot {
+				if !errors.Is(err, exec.ErrDot) || res.Launched || res.Outcome != OutcomeSetupFailed || res.BinarySHA256 != "" {
+					t.Fatalf("ErrDot refusal: result=%+v err=%v", res, err)
+				}
+				return
+			}
 			path := filepath.Join(base, "tool")
 			if tt.want == "target-copy" {
 				path = filepath.Join(target, "tool")
 			}
-			wantHash, _, err := FileSHA256(path)
-			if err != nil {
-				t.Fatal(err)
+			wantHash, _, hashErr := FileSHA256(path)
+			if hashErr != nil {
+				t.Fatal(hashErr)
 			}
-			res, err := rn.Run(context.Background(), Spec{Binary: tt.binary, Dir: tt.dir})
 			if err != nil || !res.Launched || res.Outcome != OutcomeExited || res.ExitCode != 0 || string(res.Stdout) != tt.want || res.BinarySHA256 != wantHash {
 				t.Fatalf("stdout=%q digest=%s want=%s result=%+v err=%v", res.Stdout, res.BinarySHA256, wantHash, res, err)
 			}

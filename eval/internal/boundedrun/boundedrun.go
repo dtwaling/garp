@@ -164,6 +164,11 @@ func (r *Runner) Run(ctx context.Context, spec Spec) (res Result, err error) {
 		if err != nil {
 			return
 		}
+		// Relative PATH entries are based on the harness cwd, not Spec.Dir.
+		launch.Binary, err = filepath.Abs(launch.Binary)
+		if err != nil {
+			return
+		}
 	}
 	if !filepath.IsAbs(launch.Binary) {
 		launch.Binary, err = filepath.Abs(filepath.Join(spec.Dir, launch.Binary))
