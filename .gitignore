@@ -53,3 +53,4 @@ bin/*
 dist/
 gh-body-files/
 eval/results/latest.*
+eval/results/*.evidence/
