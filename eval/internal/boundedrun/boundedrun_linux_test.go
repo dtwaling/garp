@@ -722,6 +722,129 @@ func TestRunInputDigests(t *testing.T) {
 	}
 }
 
+// Run the owner in a private process group: never signal the test harness's
+// group. The real target and its child must disappear on both owner-death
+// paths, while ordinary Close must still join and reap the owned launcher.
+func TestScopeCleanupAfterOwnerTermination(t *testing.T) {
+	if dir := os.Getenv("BOUNDED_OWNER_DIR"); dir != "" {
+		rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
+		identity := fmt.Sprintf("%s\n%s\n%d\n", rn.backend.dir, rn.backend.unit, rn.backend.launcher.Process.Pid)
+		if err := os.WriteFile(filepath.Join(dir, "scope"), []byte(identity), 0600); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			rn.Run(context.Background(), Spec{Binary: "/bin/sh", Args: []string{"-c", "sleep 30 & echo $$ $! > \"$1\"; wait", "sh", filepath.Join(dir, "targets")}})
+		}()
+		var signal [1]byte
+		if _, err := os.Stdin.Read(signal[:]); err != nil {
+			t.Fatal(err)
+		}
+		if err := rn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		if rn.backend.launcher.ProcessState == nil {
+			t.Fatal("Close did not reap launcher")
+		}
+		return
+	}
+	// Probe availability before spawning the owner; children must not silently
+	// skip and make a native regression look like a pass.
+	rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
+	if err := rn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"process_group", "pid_only", "close"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(exe, "-test.run=^TestScopeCleanupAfterOwnerTermination$")
+			cmd.Env = append(os.Environ(), "BOUNDED_OWNER_DIR="+dir, "GARP_REQUIRE_BOUNDEDRUN=1", "GORACE=atexit_sleep_ms=0")
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+			stdin, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stdin.Close()
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			t.Cleanup(func() { cmd.Process.Kill() })
+			// Also stop the exact generated unit on assertion failure, so a
+			// broken watchdog cannot leave the regression's target behind.
+			unit := fmt.Sprintf("garp-boundedrun-%d-1.scope", cmd.Process.Pid)
+			t.Cleanup(func() { runUserSystemctl(5*time.Second, "stop", unit) })
+			readReady := func(name string) []byte {
+				t.Helper()
+				deadline := time.Now().Add(5 * time.Second)
+				for time.Now().Before(deadline) {
+					data, err := os.ReadFile(filepath.Join(dir, name))
+					if err == nil && strings.HasSuffix(string(data), "\n") {
+						return data
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				t.Fatalf("owner did not report %s", name)
+				return nil
+			}
+			identity := strings.Fields(string(readReady("scope")))
+			if len(identity) != 3 || identity[1] != unit {
+				t.Fatalf("invalid scope identity: %q", identity)
+			}
+			targets := strings.Fields(string(readReady("targets")))
+			if len(targets) != 2 {
+				t.Fatalf("invalid target identities: %q", targets)
+			}
+			pgid, err := syscall.Getpgid(cmd.Process.Pid)
+			if err != nil || pgid != cmd.Process.Pid || pgid == syscall.Getpgrp() {
+				t.Fatalf("unsafe owner group %d: %v", pgid, err)
+			}
+			launcher, err := strconv.Atoi(identity[2])
+			if err != nil {
+				t.Fatal(err)
+			}
+			launcherGroup, err := syscall.Getpgid(launcher)
+			if err != nil || launcherGroup != launcher || launcherGroup == pgid {
+				t.Fatalf("launcher not isolated: group=%d owner=%d err=%v", launcherGroup, pgid, err)
+			}
+			switch mode {
+			case "process_group":
+				err = syscall.Kill(-pgid, syscall.SIGKILL)
+			case "pid_only":
+				err = cmd.Process.Kill()
+			case "close":
+				_, err = stdin.Write([]byte{1})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if (err == nil) != (mode == "close") {
+					t.Fatalf("unexpected owner exit: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("owner did not exit")
+			}
+			if err := waitScopeGone(identity[0], unit, 3*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			for _, pid := range targets {
+				assertDescendantGone(t, []byte(pid))
+			}
+			t.Logf("owner=%d launcher=%d scope=%s targets=%v cleaned", pgid, launcher, unit, targets)
+		})
+	}
+}
+
 func TestRunContextCancel(t *testing.T) {
 	rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
 	ctx, cancel := context.WithCancel(context.Background())

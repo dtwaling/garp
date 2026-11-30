@@ -448,6 +448,9 @@ func newPlatform(cfg Config) (b *platformRunner, err error) {
 	}
 	args := []string{"--user", "--scope", "--quiet", "--collect", "--unit=" + b.unit, "-p", "Delegate=yes", "-p", "OOMPolicy=continue", "-p", "MemoryAccounting=yes", "-p", "TasksAccounting=yes", "-p", "CPUAccounting=yes", "-p", fmt.Sprintf("MemoryMax=%d", int64(cfg.Concurrency)*cfg.Profile.MemoryBytes+(32<<20)), "-p", "MemorySwapMax=0", "-p", fmt.Sprintf("TasksMax=%d", cfg.Concurrency*cfg.Profile.MaxTasks+16), "--", "/bin/sh", "-c", watchdog}
 	cmd := exec.Command(cfg.SystemdRun, args...)
+	// Keep the EOF watchdog alive when the runner's process group is killed.
+	// The launcher remains owned and reaped through b.exited as before.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdin = input
 	cmd.Stdout = ow
 	// Retain a capped stderr prefix so setup failures report the launcher's
