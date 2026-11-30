@@ -51,8 +51,8 @@ func separatedScope(caller, scope string) bool {
 	return !contains(caller, scope) && !contains(scope, caller) && !strings.Contains(scope+"/", "/hermes-gateway.service/")
 }
 
-// checkSharedMemoryPolicy rejects finite shared group-OOM domains regardless of
-// their size: the scope's concurrency budget plus holder allowance cannot reserve
+// checkSharedMemoryPolicy rejects shared group-OOM domains with a finite limit
+// at or above them: the scope's concurrency budget plus holder allowance cannot reserve
 // headroom against concurrent sibling usage. The unified hierarchy root has no
 // memory controller limits; all non-root common ancestors must be readable.
 func checkSharedMemoryPolicy(root, caller, scope string) error {
@@ -64,6 +64,7 @@ func checkSharedMemoryPolicy(root, caller, scope string) error {
 	if !separatedScope(caller, scope) {
 		return fmt.Errorf("%w: refusing scope kill-domain overlap: caller=%s scope=%s", ErrUnavailable, caller, scope)
 	}
+	var sharedGroup string
 	for ancestor := filepath.Dir(scope); ancestor != "/"; ancestor = filepath.Dir(ancestor) {
 		if caller != ancestor && !strings.HasPrefix(caller, ancestor+"/") {
 			continue
@@ -85,8 +86,13 @@ func checkSharedMemoryPolicy(root, caller, scope string) error {
 		if group != "0" && group != "1" {
 			return fmt.Errorf("%w: shared ancestor %s: malformed memory.oom.group %q", ErrUnavailable, ancestor, group)
 		}
-		if limit != "max" && group == "1" {
-			return fmt.Errorf("%w: shared ancestor %s has finite memory.max=%s and memory.oom.group=1", ErrUnavailable, ancestor, limit)
+		// An OOM at an enforcing ancestor can select a group-enabled
+		// descendant even when that descendant's own memory.max is unlimited.
+		if group == "1" {
+			sharedGroup = ancestor
+		}
+		if limit != "max" && sharedGroup != "" {
+			return fmt.Errorf("%w: shared ancestor %s has finite memory.max=%s at or above memory.oom.group=1 domain %s", ErrUnavailable, ancestor, limit, sharedGroup)
 		}
 	}
 	return nil
