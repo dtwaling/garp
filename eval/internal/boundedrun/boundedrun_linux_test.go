@@ -138,8 +138,9 @@ func pointRootViewAt(t *testing.T, nsTarget, mountinfo string) {
 
 func TestUnifiedRootView(t *testing.T) {
 	// The native host's own mount state, including a legacy v1 hierarchy
-	// mounted under the unified root: a non-cgroup2 submount does not mask
-	// unified control files outside its own subtree.
+	// mounted under the unified root: the one admitted submount class, a
+	// cgroup v1 hierarchy rooted at its own root, masks no unified control
+	// files outside its own subtree and exposes none inside it.
 	const nativeMounts = "37 28 0:31 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:9 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot\n" +
 		"3179 37 0:71 / /sys/fs/cgroup/net_cls rw,relatime shared:2802 - cgroup net_cls rw,net_cls\n"
 	for _, tt := range []struct {
@@ -154,6 +155,15 @@ func TestUnifiedRootView(t *testing.T) {
 		{"no_cgroup2_mount", initCgroupNS, "3179 37 0:71 / /sys/fs/cgroup rw,relatime - cgroup net_cls rw,net_cls\n", true},
 		{"tmpfs_overmount", initCgroupNS, nativeMounts + "515 37 0:22 / /sys/fs/cgroup rw,relatime - tmpfs tmpfs rw\n", true},
 		{"masked_cgroup2_submount", initCgroupNS, nativeMounts + "516 37 0:31 / /sys/fs/cgroup/user.slice rw,relatime - cgroup2 cgroup2 rw\n", true},
+		{"foreign_file_bind_over_root_policy", initCgroupNS, nativeMounts + "517 37 8:2 /fake/max /sys/fs/cgroup/memory.max rw,relatime - ext4 /dev/sda2 rw\n", true},
+		{"foreign_file_bind_over_ancestor_max", initCgroupNS, nativeMounts + "518 37 8:2 /fake/max /sys/fs/cgroup/app/memory.max rw,relatime - ext4 /dev/sda2 rw\n", true},
+		{"foreign_file_bind_over_ancestor_oom_group", initCgroupNS, nativeMounts + "519 37 8:2 /fake/group /sys/fs/cgroup/app/memory.oom.group rw,relatime - ext4 /dev/sda2 rw\n", true},
+		{"foreign_dir_bind_over_ancestor", initCgroupNS, nativeMounts + "520 37 8:2 /fake/app /sys/fs/cgroup/app rw,relatime - ext4 /dev/sda2 rw\n", true},
+		{"v1_file_bind_over_policy_file", initCgroupNS, nativeMounts + "521 37 0:71 /memory/memory.fail_cnt /sys/fs/cgroup/app/memory.max rw,relatime - cgroup memory rw,memory\n", true},
+		{"legacy_v1_hierarchy_deep_submount", initCgroupNS, nativeMounts + "522 37 0:72 / /sys/fs/cgroup/app rw,relatime - cgroup memory rw,memory\n", false},
+		{"foreign_mount_covering_unified", initCgroupNS, nativeMounts + "523 28 8:2 /fake/fs /sys/fs rw,relatime - ext4 /dev/sda2 rw\n", true},
+		{"covering_ancestor_before_effective", initCgroupNS, "28 33 0:25 / /sys rw,nosuid,nodev,noexec,relatime shared:7 - sysfs sysfs rw\n" + nativeMounts, false},
+		{"unparseable_mount_entry", initCgroupNS, nativeMounts + "garbage entry without separator\n", true},
 		{"unreadable_mount_state", initCgroupNS, "", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -191,6 +201,53 @@ func TestRunRefusesUnverifiedRootView(t *testing.T) {
 		t.Fatalf("per-execution guard admitted a truncated view: %+v %v", res, err)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("marker exists: refused work still launched")
+	}
+}
+
+// A mount-state fixture that bind-mounts a foreign file over a shared
+// ancestor's policy file must be refused at initialization, before any
+// launcher process exists: the readable bind contents would otherwise
+// impersonate the ancestor's real memory policy.
+func TestNewRefusesPolicyDivertingMount(t *testing.T) {
+	mounts, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pointRootViewAt(t, initCgroupNS, string(mounts)+"900000 37 8:2 /fake/max /sys/fs/cgroup/user.slice/memory.max rw,relatime - ext4 /dev/sda2 rw\n")
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "launcher-started")
+	launcher := filepath.Join(dir, "launcher")
+	script := "#!/bin/sh\nprintf started > '" + marker + "'\nexit 23\n"
+	if err := os.WriteFile(launcher, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, err = New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: 100 * time.Millisecond, SystemdRun: launcher})
+	if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "divert policy reads") {
+		t.Fatalf("policy-diverting mount admitted at initialization: %v", err)
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Fatal("launcher started despite a policy-file bind in the mount-state fixture")
+	}
+}
+
+// A policy-file bind that appears in mount state after initialization must
+// fail the per-execution guard before any target is launched.
+func TestRunRefusesPolicyDivertingMount(t *testing.T) {
+	rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
+	mounts, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pointRootViewAt(t, initCgroupNS, string(mounts)+"900001 37 8:2 /fake/max /sys/fs/cgroup/user.slice/memory.max rw,relatime - ext4 /dev/sda2 rw\n")
+	marker := filepath.Join(t.TempDir(), "target-started")
+	spec := helperSpec("marker")
+	spec.Env = append(spec.Env, "BOUNDED_MARKER="+marker)
+	res, err := rn.Run(context.Background(), spec)
+	if res.Launched || !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "divert policy reads") {
+		t.Fatalf("per-execution guard admitted a policy-diverting mount: launched=%t %v", res.Launched, err)
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
 		t.Fatal("marker exists: refused work still launched")
 	}
 }

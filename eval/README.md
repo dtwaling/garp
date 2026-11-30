@@ -97,7 +97,15 @@ root: admission first proves from kernel mount and namespace state that
 cgroup namespace (a cgroup namespace roots its mount at an interior cgroup
 and hides every ancestor above it, including any enforcing memory policy),
 an effective cgroup2 mount rooted at `/` (not a bind-mounted subtree), and
-no cgroup2 mount masking a subpath. Namespaced, bind-mounted or otherwise
+no mount that could divert a policy read: anything mounted under the
+unified path other than a legacy v1 hierarchy -- a cgroup2 submount, a
+mount of any other filesystem, or a bind from any filesystem including
+cgroup v1, single-file binds over `memory.max` or `memory.oom.group`
+themselves included -- is refused, as is a later mount at `/`, `/sys`, or
+`/sys/fs` covering the unified mount. Legacy v1 hierarchy mounts are the
+one admitted submount class because their subtrees expose no cgroup2
+control files: policy reads entering them fail closed as missing controls.
+Namespaced, bind-mounted or otherwise
 unprovable presentations fail closed before any scope is created, even when
 their visible policy files read unlimited, because hidden ancestors above a
 truncated root cannot be ruled out by any readable-looking files. On a
@@ -688,9 +696,15 @@ Timing is informational and omitted from deterministic JSON.
 
 - The kill-domain root check fails closed on any cgroup view it cannot prove
   complete from kernel state: private cgroup namespaces (containers' default
-  on unified hosts), bind-mounted subtrees, and non-cgroup2 effective mounts
-  at `/sys/fs/cgroup` are refused before any scope is created, even when the
-  visible policy files read unlimited. Completeness is proven only from the
+  on unified hosts), bind-mounted subtrees, non-cgroup2 effective mounts
+  at `/sys/fs/cgroup`, any mount under it that could divert a policy read
+  (foreign filesystems and binds of any kind, including single-file binds
+  over `memory.max`/`memory.oom.group`), and later mounts at `/`, `/sys`,
+  or `/sys/fs` covering the unified mount are refused before any scope is
+  created, even when the
+  visible policy files read unlimited. Legacy v1 hierarchy submounts are the
+  one admitted class; hosts with unrelated mounts under the unified path
+  must move them or the runner refuses to start. Completeness is proven only from the
   initial cgroup-namespace identity (fixed nsfs inode, as container tooling
   also assumes) and the effective cgroup2 mount -- never from the presence or
   absence of files -- so a kernel that ever renumbered initial-namespace

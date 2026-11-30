@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -81,19 +82,28 @@ var (
 
 // checkUnifiedRootView proves from kernel mount and namespace state that
 // /sys/fs/cgroup presents the complete unified hierarchy from its real
-// global root. A visible "/" is never assumed to be the unrestricted global
+// global root, and that every policy read under it resolves on that cgroup2
+// hierarchy. A visible "/" is never assumed to be the unrestricted global
 // root: a cgroup namespace roots its cgroup2 mount at an interior cgroup, so
 // every ancestor above it -- including any enforcing memory policy -- is
 // hidden while the mount still reports root "/", and a bind mount can
 // present an arbitrary subtree the same way. Only the initial cgroup
 // namespace roots cgroup2 mounts at the true global root, so any other
 // namespace identity fails closed, as does mount state that replaces the
-// effective cgroup2 mount at /sys/fs/cgroup or masks a subpath with another
-// cgroup2 mount (non-cgroup2 submounts, such as legacy v1 hierarchies, mask
-// their own subtree only; the ancestor policy reads there fail closed as
-// unreadable). A presentation that cannot be proven complete never reaches
-// policy accounting: no set of readable-looking control files can rule out
-// hidden enforcing ancestors above a truncated root.
+// effective cgroup2 mount at /sys/fs/cgroup, mounts anything under it that
+// could divert a policy read -- a cgroup2 submount, a mount of any other
+// filesystem, or a bind from a cgroup v1 hierarchy, including single-file
+// binds over control files themselves -- or covers it from an ancestor path
+// (/, /sys, /sys/fs) mounted after the effective mount. Only legacy v1
+// hierarchy mounts under the unified mount are admitted alongside it: an
+// fstype cgroup mount rooted at its own hierarchy root is necessarily a
+// directory subtree exposing no cgroup2 control files, so policy reads
+// reaching into one fail closed as missing controls, and binds always
+// report a root other than "/" and are refused instead. Mount entries that
+// cannot be parsed are refused rather than skipped: an entry that cannot be
+// classified may be a mask. A presentation that cannot be proven complete
+// never reaches policy accounting: no set of readable-looking control files
+// can rule out hidden enforcing ancestors above a truncated root.
 func checkUnifiedRootView() error {
 	target, err := os.Readlink(selfCgroupNSPath)
 	if err != nil {
@@ -107,8 +117,23 @@ func checkUnifiedRootView() error {
 		return fmt.Errorf("%w: mount state: %v", ErrUnavailable, err)
 	}
 	const unifiedMount = "/sys/fs/cgroup"
-	var effectiveType, effectiveRoot, masked string
+	// Ancestor paths of the unified mount: a mount created after the
+	// effective cgroup2 mount (kernel mount IDs increase with creation) at
+	// any of them covers the unified mount entirely.
+	var unifiedAncestors []string
+	for p := filepath.Dir(unifiedMount); ; p = filepath.Dir(p) {
+		unifiedAncestors = append(unifiedAncestors, p)
+		if p == "/" {
+			break
+		}
+	}
+	var effectiveType, effectiveRoot, diverting string
+	var effectiveID, coveringID = -1, -1
+	var coveringMount string
 	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" {
+			continue
+		}
 		fields := strings.Fields(line)
 		sep := -1
 		for i, field := range fields {
@@ -118,26 +143,54 @@ func checkUnifiedRootView() error {
 			}
 		}
 		if sep < 6 || sep+1 >= len(fields) {
-			continue
+			return fmt.Errorf("%w: unparseable mount entry %q", ErrUnavailable, line)
+		}
+		id, idErr := strconv.Atoi(fields[0])
+		if idErr != nil || id < 0 {
+			return fmt.Errorf("%w: unparseable mount ID in %q", ErrUnavailable, line)
 		}
 		root, mountPoint, fstype := fields[3], fields[4], fields[sep+1]
-		if mountPoint == unifiedMount {
-			// The last mount at the unified path is the effective one.
-			effectiveType, effectiveRoot = fstype, root
-			continue
+		switch {
+		case mountPoint == unifiedMount:
+			// The newest mount at the unified path is the effective one.
+			if id > effectiveID {
+				effectiveID, effectiveType, effectiveRoot = id, fstype, root
+			}
+		case slices.Contains(unifiedAncestors, mountPoint):
+			if id > coveringID {
+				coveringID, coveringMount = id, mountPoint
+			}
+		case !strings.HasPrefix(mountPoint, unifiedMount+"/"):
+			// A mount elsewhere cannot divert a policy read under the
+			// unified mount.
+		case fstype == "cgroup" && root == "/":
+			// The one admitted submount class: a legacy v1 hierarchy mount,
+			// always a directory subtree exposing no cgroup2 control files,
+			// so policy reads reaching into it fail closed as missing
+			// controls.
+		default:
+			// Anything else mounted under the unified mount can divert a
+			// policy read off the complete cgroup2 hierarchy, whatever it
+			// covers: a single-file bind over a control file answers reads
+			// from a foreign filesystem, and a directory bind fabricates an
+			// entire ancestor. Binds from a cgroup v1 hierarchy report a
+			// root other than "/" and land here too.
+			if diverting == "" {
+				diverting = fmt.Sprintf("%s (fstype %s)", mountPoint, fstype)
+			}
 		}
-		if fstype == "cgroup2" && strings.HasPrefix(mountPoint, unifiedMount+"/") && masked == "" {
-			masked = mountPoint
-		}
-	}
-	if masked != "" {
-		return fmt.Errorf("%w: cgroup2 mount at %s masks unified hierarchy paths", ErrUnavailable, masked)
 	}
 	if effectiveType != "cgroup2" {
 		return fmt.Errorf("%w: effective mount at %s is %q, not cgroup2", ErrUnavailable, unifiedMount, effectiveType)
 	}
 	if effectiveRoot != "/" {
 		return fmt.Errorf("%w: cgroup2 mount at %s roots at %q, not the complete hierarchy", ErrUnavailable, unifiedMount, effectiveRoot)
+	}
+	if diverting != "" {
+		return fmt.Errorf("%w: mount %s under %s can divert policy reads off the unified hierarchy", ErrUnavailable, diverting, unifiedMount)
+	}
+	if coveringMount != "" && coveringID > effectiveID {
+		return fmt.Errorf("%w: mount at %s covers %s, so policy reads cannot reach the effective cgroup2 mount", ErrUnavailable, coveringMount, unifiedMount)
 	}
 	return nil
 }
