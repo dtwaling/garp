@@ -30,6 +30,15 @@ type Results struct {
 	Harness Harness           `json:"harness"`
 	Systems Systems           `json:"systems"`
 	Corpora map[string]Corpus `json:"corpora"`
+	Bounded *BoundedInfo      `json:"-"`
+}
+
+// BoundedInfo is informational and never changes the frozen results JSON.
+type BoundedInfo struct {
+	Backend, ProfileSummary    string
+	Concurrency, Executions    int
+	PeakMemoryBytes, PeakTasks uint64
+	EvidenceDir                string
 }
 type Harness struct {
 	QuerySHA256    map[string]string `json:"query_sha256"`
@@ -222,6 +231,9 @@ func WriteMarkdown(w io.Writer, r Results, baseline *Results) error {
 			fmt.Fprintf(&b, "| %s | %.6f | %.6f | %.6f |\n", system, percentile(seconds, 0.5), percentile(seconds, 0.95), total)
 		}
 		b.WriteByte('\n')
+	}
+	if info := r.Bounded; info != nil {
+		fmt.Fprintf(&b, "### bounded execution (informational)\n\nBackend: %s\n\nProfile: %s\n\nConcurrency: %d; executions: %d; peak memory: %d bytes; peak tasks: %d\n\nEvidence: %s\n\n", info.Backend, info.ProfileSummary, info.Concurrency, info.Executions, info.PeakMemoryBytes, info.PeakTasks, info.EvidenceDir)
 	}
 	_, err := io.WriteString(w, b.String())
 	return err

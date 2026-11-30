@@ -2,6 +2,7 @@ package systems
 
 import (
 	"fmt"
+	"garp/eval/internal/boundedrun"
 	"os/exec"
 	"reflect"
 	"strings"
@@ -9,6 +10,7 @@ import (
 )
 
 func TestRunRG(t *testing.T) {
+	rn := testRunner(t, boundedrun.DefaultProfile())
 	if _, err := exec.LookPath("rg"); err != nil {
 		t.Skip("rg not on PATH")
 	}
@@ -26,16 +28,16 @@ func TestRunRG(t *testing.T) {
 		{[]string{"absent", "alpha"}, nil},
 		{nil, nil},
 	} {
-		r, err := RunRG(root, tc.args)
+		r, err := RunRG(rn, "query", root, tc.args)
 		if err != nil || !reflect.DeepEqual(r.Ranking, tc.want) || string(r.Stdout) != strings.Join(tc.want, "\n") {
 			t.Fatalf("args %v: %+v, %v; want %v", tc.args, r, err, tc.want)
 		}
 	}
-	version, err := RGVersion()
+	version, err := RGVersion(rn)
 	if err != nil || !strings.HasPrefix(version, "ripgrep ") || strings.Contains(version, "\n") {
 		t.Fatalf("version %q, %v", version, err)
 	}
-	if _, err := RunRG(root+"/missing", []string{"alpha"}); err == nil {
+	if _, err := RunRG(rn, "query", root+"/missing", []string{"alpha"}); err == nil {
 		t.Fatal("rg error must not become an empty match")
 	}
 	// A later term must intersect every batch, then restore global path order.
@@ -46,7 +48,7 @@ func TestRunRG(t *testing.T) {
 		files[name] = "alpha beta"
 		want = append(want, name)
 	}
-	r, err := RunRG(writeCorpus(t, files), []string{"alpha", "beta"})
+	r, err := RunRG(rn, "query", writeCorpus(t, files), []string{"alpha", "beta"})
 	if err != nil || !reflect.DeepEqual(r.Ranking, want) {
 		t.Fatalf("batched ranking: %d files, %v", len(r.Ranking), err)
 	}
