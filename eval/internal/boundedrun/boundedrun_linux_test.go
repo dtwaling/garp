@@ -137,6 +137,30 @@ func TestWaitGoneReportsLeak(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+func TestTaskEvents(t *testing.T) {
+	for _, tt := range []struct {
+		name, data string
+		want       uint64
+		wantErr    bool
+	}{
+		{"zero", "max 0\n", 0, false}, {"breach", "max 3\n", 3, false},
+		{"missing_file", "", 0, true}, {"missing_counter", "other 0\n", 0, true},
+		{"malformed", "max nope\n", 0, true}, {"partial", "max\n", 0, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tt.data != "" {
+				if err := os.WriteFile(filepath.Join(dir, "pids.events"), []byte(tt.data), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			n, err := taskEvents(dir)
+			if n != tt.want || (err != nil) != tt.wantErr {
+				t.Fatalf("events=%d err=%v", n, err)
+			}
+		})
+	}
+}
 func requireOrSkipLinuxBackend(t *testing.T, cfg Config) *Runner {
 	t.Helper()
 	rn, err := New(cfg)
@@ -188,11 +212,17 @@ func TestBoundedRunHelperProcess(t *testing.T) {
 		runtime.KeepAlive(b)
 	case "tasks":
 		for i := 0; i < 32; i++ {
-			if exec.Command("/bin/sleep", "30").Start() != nil {
+			cmd := exec.Command("/bin/sleep", "30")
+			if cmd.Start() != nil {
 				break
 			}
+			if i == 0 {
+				fmt.Println(cmd.Process.Pid)
+			}
 		}
-		time.Sleep(30 * time.Second)
+		// A denied fork does not stop existing tasks from doing work.
+		for {
+		}
 	case "spin":
 		runtime.GOMAXPROCS(4)
 		for i := 0; i < 4; i++ {
@@ -242,7 +272,7 @@ func TestRunLimits(t *testing.T) {
 		change     func(*Profile)
 	}{
 		{"memory", "memory", OutcomeMemoryLimit, func(p *Profile) { p.MemoryBytes = 16 << 20 }},
-		{"tasks", "tasks", OutcomeTasksLimit, func(p *Profile) { p.MaxTasks = 6; p.WallTime = 400 * time.Millisecond }},
+		{"tasks", "tasks", OutcomeTasksLimit, func(p *Profile) { p.MaxTasks = 16; p.WallTime = 10 * time.Second }},
 		{"cpu_spin", "spin", OutcomeDeadlineExceeded, func(p *Profile) { p.CPUs = .2; p.WallTime = 400 * time.Millisecond }},
 		{"wall", "sleep", OutcomeDeadlineExceeded, func(p *Profile) { p.WallTime = 300 * time.Millisecond }},
 		{"descendants", "descendants", OutcomeDeadlineExceeded, func(p *Profile) { p.WallTime = 300 * time.Millisecond }},
@@ -266,7 +296,7 @@ func TestRunLimits(t *testing.T) {
 			if tt.mode == "memory" && (res.MemoryEvents.OOMKill+res.MemoryEvents.OOMGroupKill == 0 || res.MemoryPeakBytes == 0) {
 				t.Fatal("missing OOM evidence")
 			}
-			if tt.mode == "memory" || tt.mode == "descendants" {
+			if tt.mode == "memory" || tt.mode == "descendants" || tt.mode == "tasks" {
 				assertDescendantGone(t, res.Stdout)
 			}
 			if (tt.mode == "sleep" || tt.mode == "descendants") && res.Elapsed >= 2*time.Second {
@@ -276,8 +306,8 @@ func TestRunLimits(t *testing.T) {
 				t.Fatal("output termination bound exceeded")
 			}
 			t.Logf("scope=%s leaf=%s outcome=%s elapsed=%s memory_peak=%d oom=%+v pids_peak=%d pids_max=%d cpu=%+v", res.ScopeUnit, res.LeafCgroup, res.Outcome, res.Elapsed, res.MemoryPeakBytes, res.MemoryEvents, res.PidsPeak, res.PidsEventsMax, res.CPUStat)
-			if tt.mode == "tasks" && res.PidsEventsMax == 0 {
-				t.Fatal("missing task evidence")
+			if tt.mode == "tasks" && (res.PidsEventsMax == 0 || res.Elapsed >= 2*time.Second) {
+				t.Fatal("missing task evidence or delayed task termination")
 			}
 			if tt.mode == "spin" && (res.CPUStat.NrThrottled == 0 || res.CPUStat.ThrottledUsec == 0) {
 				t.Fatal("missing throttle evidence")
@@ -540,7 +570,7 @@ func TestRunConcurrency(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			res, err := rn.Run(context.Background(), helperSpec("ok"))
-			if err != nil || res.Outcome != OutcomeExited || res.ExitCode != 0 {
+			if err != nil || res.Outcome != OutcomeExited || res.ExitCode != 0 || res.PidsEventsMax != 0 {
 				t.Errorf("%+v %v", res, err)
 			}
 		}()

@@ -134,6 +134,14 @@ with the same explicit `-limit-*` flags and a fresh `-evidence` directory:
 Concurrency is 1 by default, bounded to 1..64; eval uses 1. The shared scope
 limits aggregate memory to `concurrency * memory_bytes + 32 MiB` and tasks to
 `concurrency * max_tasks + 16`, with zero swap. CPU bandwidth is per leaf.
+The kernel task limit denies growth but does not stop existing tasks. While a
+target runs, the execution wait loop polls `pids.events` every 5 ms and kills
+the whole leaf on a breach; unreadable, malformed or missing counters fail
+closed. This adds one control-file read per tick per active leaf. Detection
+latency includes scheduler and control-file read delays, so 5 ms is not a
+hard real-time guarantee. Polling stops before cleanup, with no separate
+monitor goroutine to join. Final counters are still collected after the leaf
+is empty; CPU throttling alone remains nonfatal.
 An explicitly expected limit (for example `-expect memory_limit` for a pinned
 historical control) prints `NEGATIVE CONTROL ... not a product success` and
 remains visibly classified in evidence. The CLI returns 0 only when all

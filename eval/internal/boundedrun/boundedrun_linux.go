@@ -345,6 +345,20 @@ func readCounters(dir, name string) (map[string]uint64, error) {
 	}
 	return m, nil
 }
+
+// taskEvents requires the breach counter; an absent counter is not a safe zero.
+func taskEvents(dir string) (uint64, error) {
+	m, err := readCounters(dir, "pids.events")
+	if err != nil {
+		return 0, err
+	}
+	n, ok := m["max"]
+	if !ok {
+		return 0, errors.New("missing pids.events max counter")
+	}
+	return n, nil
+}
+
 func readPeak(dir, name string) (uint64, error) {
 	data, err := os.ReadFile(filepath.Join(dir, name))
 	if err != nil {
@@ -386,9 +400,8 @@ func readMeasurements(dir string, res *Result) error {
 	m, one := readCounters(dir, "memory.events")
 	err = errors.Join(err, one)
 	res.MemoryEvents = MemoryEvents{Low: m["low"], High: m["high"], Max: m["max"], OOM: m["oom"], OOMKill: m["oom_kill"], OOMGroupKill: m["oom_group_kill"]}
-	m, one = readCounters(dir, "pids.events")
+	res.PidsEventsMax, one = taskEvents(dir)
 	err = errors.Join(err, one)
-	res.PidsEventsMax = m["max"]
 	m, one = readCounters(dir, "cpu.stat")
 	err = errors.Join(err, one)
 	res.CPUStat = CPUStat{UsageUsec: m["usage_usec"], UserUsec: m["user_usec"], SystemUsec: m["system_usec"], NrPeriods: m["nr_periods"], NrThrottled: m["nr_throttled"], ThrottledUsec: m["throttled_usec"]}
@@ -460,20 +473,35 @@ func (b *platformRunner) run(ctx context.Context, r *Runner, spec Spec, seq uint
 		}
 		return writeControl(leaf, "cgroup.kill", "1")
 	}
-	select {
-	case state = <-waited:
-	case <-overflow:
-		err = kill()
-	case <-timer.C:
-		deadline = true
-		err = kill()
-	case <-ctx.Done():
-		canceled = true
-		err = kill()
-	case <-r.done:
-		canceled = true
-		err = kill()
+	// Each leaf is new, so any max event is a breach. Poll inline: no
+	// monitor goroutine can outlive execution or race leaf removal/Close.
+	taskPoll := time.NewTicker(5 * time.Millisecond)
+	defer taskPoll.Stop()
+monitor:
+	for {
+		select {
+		case state = <-waited:
+		case <-taskPoll.C:
+			n, e := taskEvents(leaf)
+			if e == nil && n == 0 {
+				continue
+			}
+			err = errors.Join(e, kill())
+		case <-overflow:
+			err = kill()
+		case <-timer.C:
+			deadline = true
+			err = kill()
+		case <-ctx.Done():
+			canceled = true
+			err = kill()
+		case <-r.done:
+			canceled = true
+			err = kill()
+		}
+		break monitor
 	}
+	taskPoll.Stop()
 	if state == nil {
 		select {
 		case state = <-waited:
