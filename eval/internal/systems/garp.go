@@ -3,12 +3,13 @@ package systems
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"os/exec"
 	"strings"
 	"time"
+
+	"garp/eval/internal/boundedrun"
 )
 
 // Run keeps normalized output bytes intact for token counts and hit@N.
@@ -23,35 +24,46 @@ type Run struct {
 }
 
 // GarpVersion returns the trimmed first line of the binary's --version output.
-func GarpVersion(bin string) (string, error) {
-	out, err := exec.Command(bin, "--version").Output()
+func GarpVersion(rn *boundedrun.Runner, source, bin string) (string, error) {
+	if rn == nil {
+		return "", boundedrun.ErrUnavailable
+	}
+	res, err := rn.Run(context.Background(), boundedrun.Spec{Source: source, Label: "version", Binary: bin, Args: []string{"--version"}})
 	if err != nil {
 		return "", fmt.Errorf("garp version: %w", err)
 	}
-	line, _, _ := strings.Cut(string(out), "\n")
+	if res.Outcome != boundedrun.OutcomeExited || res.ExitCode != 0 {
+		return "", fmt.Errorf("garp version: exit status %d, signal: %s", res.ExitCode, res.Signal)
+	}
+	line, _, _ := strings.Cut(string(res.Stdout), "\n")
 	return strings.TrimSpace(line), nil
 }
 
 // RunGarp runs either garp version once, with stdin closed. rootAbs is the
 // absolute logical corpus subtree, without resolving symlinks. args must have
 // passed queryset.Validate; the cache must contain only verified manifest files.
-func RunGarp(bin, corpus, rootAbs string, args []string) (Run, error) {
+// Resource and containment failures return errors, never scored Run.Err misses.
+func RunGarp(rn *boundedrun.Runner, source, label, bin, corpus, rootAbs string, args []string) (Run, error) {
+	if rn == nil {
+		return Run{}, boundedrun.ErrUnavailable
+	}
 	argv := append([]string(nil), args...)
 	argv = append(argv, "--json", "--startdir", rootAbs, "--no-ignore", "--file-timeout-binary", "60000")
 	if corpus == "code" {
 		argv = append(argv, "--code")
 	}
-	cmd := exec.Command(bin, argv...)
-	start := time.Now()
-	stdout, err := cmd.Output()
-	r := Run{Stdout: normalizeGarp(stdout, rootAbs), Wall: time.Since(start)}
+	res, err := rn.Run(context.Background(), boundedrun.Spec{Source: source, Label: label, Binary: bin, Args: argv})
+	r := Run{Wall: res.Elapsed}
 	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
-			r.Err = exit.Error()
-			return r, nil
+		return r, err
+	}
+	r.Stdout = normalizeGarp(res.Stdout, rootAbs)
+	if res.Outcome == boundedrun.OutcomeSignaled || res.ExitCode != 0 {
+		r.Err = fmt.Sprintf("exit status %d", res.ExitCode)
+		if res.Outcome == boundedrun.OutcomeSignaled {
+			r.Err = fmt.Sprintf("signal: %s", res.Signal)
 		}
-		return r, fmt.Errorf("start garp: %w", err)
+		return r, nil
 	}
 	var body struct {
 		Results []struct {

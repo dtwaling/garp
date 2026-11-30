@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"time"
 	"unicode"
 
+	"garp/eval/internal/boundedrun"
 	"garp/eval/internal/corpus"
 	"garp/eval/internal/metrics"
 	"garp/eval/internal/queryset"
@@ -28,9 +30,12 @@ import (
 // Tests lower only the query-count minimums, never the content checks.
 var minimums = queryset.DesignMinimums()
 
+var newRunner = boundedrun.New
+var closeRunner = (*boundedrun.Runner).Close
+
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
-func run(argv []string, stdout, stderr io.Writer) int {
+func run(argv []string, stdout, stderr io.Writer) (status int) {
 	flags := flag.NewFlagSet("eval", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	cache := flags.String("cache", "", "verified corpus cache (required)")
@@ -44,13 +49,26 @@ func run(argv []string, stdout, stderr io.Writer) int {
 	pool := flags.String("pool", "", "blind pool for comma-separated query IDs; writes no results")
 	queriesDir := flags.String("queries", "queries", "query-set directory")
 	manifestsDir := flags.String("manifests", "manifests", "manifest directory")
+	pf := boundedrun.BindProfileFlags(flags)
+	evidenceDir := flags.String("evidence", "", "durable bounded-execution evidence directory")
 	if err := flags.Parse(argv); err != nil {
 		if err == flag.ErrHelp {
 			return 0
 		}
 		return 2
 	}
+	var runErr error
 	fail := func(err error) int {
+		runErr = err
+		var limit *boundedrun.LimitError
+		if errors.As(err, &limit) {
+			if *pool != "" {
+				fmt.Fprintln(stderr, "pool: resource limit -- evaluation aborted")
+			} else {
+				fmt.Fprintf(stderr, "resource limit: %v -- evaluation aborted\n", limit)
+			}
+			return 3
+		}
 		// Even diagnostics in blind mode must not disclose judgments or producers.
 		if *pool != "" {
 			fmt.Fprintln(stderr, "pool: validation or execution failed")
@@ -65,9 +83,7 @@ func run(argv []string, stdout, stderr io.Writer) int {
 	if *synonymOR != "" && *baselinePath != "" {
 		return fail(fmt.Errorf("-baseline cannot be combined with -synonym-or"))
 	}
-	if _, err := exec.LookPath("rg"); err != nil {
-		return fail(fmt.Errorf("rg is required: %w", err))
-	}
+
 	for _, f := range []struct{ name, value string }{{"-cache", *cache}, {"-candidate", *candidate}, {"-previous", *previous}} {
 		if f.value == "" {
 			return fail(fmt.Errorf("%s is required", f.name))
@@ -75,6 +91,63 @@ func run(argv []string, stdout, stderr io.Writer) int {
 	}
 	if *pool == "" && *previousRef == "" {
 		return fail(fmt.Errorf("-previous-ref is required"))
+	}
+	profile, err := pf.Resolve()
+	if err != nil {
+		return fail(err)
+	}
+	if *evidenceDir == "" {
+		if *pool != "" {
+			*evidenceDir, err = os.MkdirTemp("", "garp-eval-pool-evidence-*")
+			if err != nil {
+				return fail(err)
+			}
+		} else {
+			*evidenceDir = fmt.Sprintf("%s.evidence/%s-%d", *out, time.Now().UTC().Format("20060102T150405Z"), os.Getpid())
+		}
+	}
+	ev, err := boundedrun.OpenEvidence(*evidenceDir, false)
+	if err != nil {
+		return fail(err)
+	}
+	var rn *boundedrun.Runner
+	// Finalize every post-open return, including backend refusal. Persistence or
+	// cleanup failure invalidates success, but never hides a resource-limit abort.
+	defer func() {
+		session := boundedrun.SessionSummary{Profile: profile, Concurrency: 1}
+		cleanupFailure := func(err error) {
+			if err == nil {
+				return
+			}
+			runErr = errors.Join(runErr, err)
+			if *pool != "" {
+				fmt.Fprintln(stderr, "pool: bounded execution cleanup failed")
+			} else {
+				fmt.Fprintf(stderr, "bounded execution cleanup failed: %v\n", err)
+			}
+			if status != 3 {
+				status = 2
+			}
+		}
+		if rn != nil {
+			cleanupFailure(closeRunner(rn))
+			s := rn.Summary()
+			session.Backend, session.ScopeUnit, session.Runs = s.Backend, s.ScopeUnit, s.Runs
+			session.PeakMemoryBytes, session.PeakTasks = s.PeakMemoryBytes, s.PeakTasks
+		}
+		session.ExitCode = status
+		if runErr != nil {
+			session.Error = runErr.Error()
+		}
+		cleanupFailure(ev.WriteSession(session))
+		cleanupFailure(ev.Close())
+	}()
+	if _, err := exec.LookPath("rg"); err != nil {
+		return fail(fmt.Errorf("rg is required: %w", err))
+	}
+	rn, err = newRunner(boundedrun.Config{Profile: profile, Concurrency: 1, Evidence: ev})
+	if err != nil {
+		return fail(fmt.Errorf("unavailable: %w", err))
 	}
 	type input struct {
 		manifest corpus.Manifest
@@ -196,7 +269,7 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		} else if !*noGate && *synonymOR == "" {
 			return fail(fmt.Errorf("baseline missing: run make eval-baseline"))
 		}
-		pv, err := systems.GarpVersion(*previous)
+		pv, err := systems.GarpVersion(rn, "previous", *previous)
 		if err != nil {
 			return fail(err)
 		}
@@ -211,11 +284,11 @@ func run(argv []string, stdout, stderr io.Writer) int {
 				}
 			}
 		}
-		cv, err := systems.GarpVersion(*candidate)
+		cv, err := systems.GarpVersion(rn, "candidate", *candidate)
 		if err != nil {
 			return fail(err)
 		}
-		rv, err := systems.RGVersion()
+		rv, err := systems.RGVersion(rn)
 		if err != nil {
 			return fail(err)
 		}
@@ -242,11 +315,11 @@ func run(argv []string, stdout, stderr io.Writer) int {
 				var r systems.Run
 				switch system {
 				case "candidate":
-					r, err = systems.RunGarp(*candidate, name, rootAbs, q.Args)
+					r, err = systems.RunGarp(rn, "candidate", q.ID, *candidate, name, rootAbs, q.Args)
 				case "previous":
-					r, err = systems.RunGarp(*previous, name, rootAbs, in.origSet.Queries[qi].Args)
+					r, err = systems.RunGarp(rn, "previous", q.ID, *previous, name, rootAbs, in.origSet.Queries[qi].Args)
 				case "rg":
-					r, err = systems.RunRG(rootAbs, q.Args)
+					r, err = systems.RunRG(rn, q.ID, rootAbs, q.Args)
 				case "bm25":
 					start := time.Now()
 					r.Ranking = in.indexes[q.Root].Search(systems.Terms(q.Args))
@@ -310,6 +383,12 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	var jsonOut, md bytes.Buffer
+	summary := rn.Summary()
+	result.Bounded = &report.BoundedInfo{
+		Backend: summary.Backend, Concurrency: summary.Concurrency, Executions: summary.Runs,
+		PeakMemoryBytes: summary.PeakMemoryBytes, PeakTasks: summary.PeakTasks, EvidenceDir: *evidenceDir,
+		ProfileSummary: fmt.Sprintf("memory=%d bytes, swap=0, tasks=%d, CPUs=%g, wall=%s, stdout=%d bytes, stderr=%d bytes", profile.MemoryBytes, profile.MaxTasks, profile.CPUs, profile.WallTime, profile.StdoutBytes, profile.StderrBytes),
+	}
 	if err := report.WriteJSON(&jsonOut, result); err != nil {
 		return fail(err)
 	}
@@ -335,7 +414,7 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		}
 		md.WriteByte('\n')
 	}
-	status := 0
+	status = 0
 	if !*noGate {
 		// Compare exactly the representations persisted on disk, not a rounded
 		// baseline against full-precision macro means (e.g. 2/3 rounds upward).

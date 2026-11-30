@@ -35,6 +35,7 @@ func TestResultsWriters(t *testing.T) {
 	if err := WriteJSON(&a, r); err != nil {
 		t.Fatal(err)
 	}
+	r.Bounded = &BoundedInfo{Backend: "test-backend", ProfileSummary: "finite", Concurrency: 1, Executions: 3, PeakMemoryBytes: 123, PeakTasks: 4, EvidenceDir: "/private/evidence"}
 	if err := WriteJSON(&b, r); err != nil {
 		t.Fatal(err)
 	}
@@ -49,6 +50,11 @@ func TestResultsWriters(t *testing.T) {
 	a.Reset()
 	if err := WriteMarkdown(&a, r, &baseline); err != nil {
 		t.Fatal(err)
+	}
+	for _, want := range []string{"### bounded execution", "test-backend", "/private/evidence"} {
+		if !strings.Contains(a.String(), want) {
+			t.Errorf("missing bounded metadata %q", want)
+		}
 	}
 	for _, want := range []string{"## docs (1 queries, 3 files)", "| candidate | 0.000000 | 0.000000 | 0.000000 | 0.333333 |", "### by kind (R@5 / MRR@10)", "### decision gate (docs): garp MRR@10 - bm25 MRR@10 = +0.083333", "q: first-gold rank 1 -> 3", "q candidate: other.txt", "one pass", "| candidate | 1.000000 | 2.000000 | 3.000000 |"} {
 		if !strings.Contains(a.String(), want) {

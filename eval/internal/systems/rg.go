@@ -1,13 +1,15 @@
 package systems
 
 import (
-	"errors"
+	"context"
 	"fmt"
 	"os/exec"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
+
+	"garp/eval/internal/boundedrun"
 )
 
 // Terms removes whitelisted query flags and their values. Callers must first
@@ -30,7 +32,14 @@ func Terms(args []string) []string {
 // RunRG intersects whole-word, case-insensitive term matches. It retains rg's
 // default binary handling and reports every surviving file, in path order.
 // rootAbs and the verified-cache/validated-args contract match RunGarp.
-func RunRG(rootAbs string, args []string) (Run, error) {
+func RunRG(rn *boundedrun.Runner, label, rootAbs string, args []string) (Run, error) {
+	if rn == nil {
+		return Run{}, boundedrun.ErrUnavailable
+	}
+	bin, err := exec.LookPath("rg")
+	if err != nil {
+		return Run{}, err
+	}
 	start := time.Now()
 	r := Run{}
 	files := []string{rootAbs}
@@ -61,16 +70,17 @@ func RunRG(rootAbs string, args []string) (Run, error) {
 			}
 			argv = append(argv, "--")
 			argv = append(argv, files[begin:min(begin+500, len(files))]...)
-			stdout, err := exec.Command("rg", argv...).Output()
+			res, err := rn.Run(context.Background(), boundedrun.Spec{Source: "rg", Label: label, Binary: bin, Args: argv})
 			if err != nil {
-				var exit *exec.ExitError
-				if !errors.As(err, &exit) || exit.ExitCode() != 1 {
-					r.Wall = time.Since(start)
-					return r, fmt.Errorf("rg: %w", err)
-				}
+				r.Wall = time.Since(start)
+				return r, fmt.Errorf("rg: %w", err)
 			}
-			if len(stdout) != 0 {
-				next = append(next, strings.Split(strings.TrimSuffix(string(stdout), "\n"), "\n")...)
+			if res.Outcome != boundedrun.OutcomeExited || (res.ExitCode != 0 && res.ExitCode != 1) {
+				r.Wall = time.Since(start)
+				return r, fmt.Errorf("rg: exit status %d, signal: %s", res.ExitCode, res.Signal)
+			}
+			if len(res.Stdout) != 0 {
+				next = append(next, strings.Split(strings.TrimSuffix(string(res.Stdout), "\n"), "\n")...)
 			}
 		}
 		files = unique(next)
@@ -85,11 +95,21 @@ func RunRG(rootAbs string, args []string) (Run, error) {
 }
 
 // RGVersion records the installed baseline's version, not a harness pin.
-func RGVersion() (string, error) {
-	out, err := exec.Command("rg", "--version").Output()
+func RGVersion(rn *boundedrun.Runner) (string, error) {
+	if rn == nil {
+		return "", boundedrun.ErrUnavailable
+	}
+	bin, err := exec.LookPath("rg")
+	if err != nil {
+		return "", err
+	}
+	res, err := rn.Run(context.Background(), boundedrun.Spec{Source: "rg", Label: "version", Binary: bin, Args: []string{"--version"}})
 	if err != nil {
 		return "", fmt.Errorf("rg version: %w", err)
 	}
-	line, _, _ := strings.Cut(string(out), "\n")
+	if res.Outcome != boundedrun.OutcomeExited || res.ExitCode != 0 {
+		return "", fmt.Errorf("rg version: exit status %d, signal: %s", res.ExitCode, res.Signal)
+	}
+	line, _, _ := strings.Cut(string(res.Stdout), "\n")
 	return line, nil
 }

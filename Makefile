@@ -13,6 +13,7 @@ BUILD_FLAGS=-trimpath -ldflags "$(LDFLAGS)"
 TRACKED_BINS=bin/garp bin/garp.exe
 EVAL_CACHE ?= $(HOME)/.cache/garp-eval
 EVAL_BASELINE_REF ?= v0.10.0
+EVAL_LIMITS ?=
 DIST_PLATFORMS=linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
 # Go stamps vcs.modified=true (+dirty) if ANY tracked or untracked file differs from HEAD,
 # so every build first restores the tracked release binaries (regenerate with `make release`).
@@ -77,7 +78,7 @@ eval:
 	@$(RESTORE_BINS)
 	CGO_ENABLED=0 GOPROXY=off go build $(BUILD_FLAGS) -o bin/garp-eval .
 	cd eval && GOPROXY=off go build -o ../bin/eval-harness ./cmd/eval
-	@cd eval && ../bin/eval-harness -cache "$(abspath $(EVAL_CACHE))" -candidate ../bin/garp-eval -previous "$(abspath $(EVAL_CACHE))/bin/garp-$(EVAL_BASELINE_REF)" -previous-ref "$(EVAL_BASELINE_REF)" -baseline "results/$(EVAL_BASELINE_REF).json" -out results/latest; s=$$?; [ $$s -eq 0 ] || echo "eval: harness exit $$s (1 = quality regression, 2 = harness or setup error)" >&2; exit $$s
+	@cd eval && ../bin/eval-harness $(EVAL_LIMITS) -cache "$(abspath $(EVAL_CACHE))" -candidate ../bin/garp-eval -previous "$(abspath $(EVAL_CACHE))/bin/garp-$(EVAL_BASELINE_REF)" -previous-ref "$(EVAL_BASELINE_REF)" -baseline "results/$(EVAL_BASELINE_REF).json" -out results/latest; s=$$?; [ $$s -eq 0 ] || echo "eval: harness exit $$s (1 = quality regression, 2 = harness or setup error, 3 = resource limit abort)" >&2; exit $$s
 
 # Compare synonym expansion with original wording on the same binary.
 eval-or:
@@ -85,14 +86,14 @@ eval-or:
 	@$(RESTORE_BINS)
 	CGO_ENABLED=0 GOPROXY=off go build $(BUILD_FLAGS) -o bin/garp-eval .
 	cd eval && GOPROXY=off go build -o ../bin/eval-harness ./cmd/eval
-	@cd eval && ../bin/eval-harness -cache "$(abspath $(EVAL_CACHE))" -candidate ../bin/garp-eval -previous ../bin/garp-eval -previous-ref single-wording -synonym-or queries/synonym_or.json -out results/latest.or; s=$$?; [ $$s -eq 0 ] || echo "eval-or: harness exit $$s (1 = quality regression, 2 = harness or setup error)" >&2; exit $$s
+	@cd eval && ../bin/eval-harness $(EVAL_LIMITS) -cache "$(abspath $(EVAL_CACHE))" -candidate ../bin/garp-eval -previous ../bin/garp-eval -previous-ref single-wording -synonym-or queries/synonym_or.json -out results/latest.or; s=$$?; [ $$s -eq 0 ] || echo "eval-or: harness exit $$s (1 = quality regression, 2 = harness or setup error, 3 = resource limit abort)" >&2; exit $$s
 
 # Record the previous release as candidate without applying the quality gate.
 eval-baseline:
 	@mkdir -p bin
 	@$(RESTORE_BINS)
 	cd eval && GOPROXY=off go build -o ../bin/eval-harness ./cmd/eval
-	@cd eval && ../bin/eval-harness -cache "$(abspath $(EVAL_CACHE))" -candidate "$(abspath $(EVAL_CACHE))/bin/garp-$(EVAL_BASELINE_REF)" -previous "$(abspath $(EVAL_CACHE))/bin/garp-$(EVAL_BASELINE_REF)" -previous-ref "$(EVAL_BASELINE_REF)" -out "results/$(EVAL_BASELINE_REF)" -no-gate; s=$$?; [ $$s -eq 0 ] || echo "eval: harness exit $$s (1 = quality regression, 2 = harness or setup error)" >&2; exit $$s
+	@cd eval && ../bin/eval-harness $(EVAL_LIMITS) -cache "$(abspath $(EVAL_CACHE))" -candidate "$(abspath $(EVAL_CACHE))/bin/garp-$(EVAL_BASELINE_REF)" -previous "$(abspath $(EVAL_CACHE))/bin/garp-$(EVAL_BASELINE_REF)" -previous-ref "$(EVAL_BASELINE_REF)" -out "results/$(EVAL_BASELINE_REF)" -no-gate; s=$$?; [ $$s -eq 0 ] || echo "eval: harness exit $$s (1 = quality regression, 2 = harness or setup error, 3 = resource limit abort)" >&2; exit $$s
 
 # Format Go code
 fmt:
