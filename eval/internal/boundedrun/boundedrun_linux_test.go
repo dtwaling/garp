@@ -582,12 +582,141 @@ func TestNewSetupDiagnostics(t *testing.T) {
 			t.Fatalf("no launcher ran, diagnostics must be absent: %v", err)
 		}
 	})
+	t.Run("stalled_launcher_reaped", func(t *testing.T) {
+		// A launcher that never reports identity and never exits must be
+		// terminated and reaped by the time the constructor returns, with its
+		// signal exit retained as evidence.
+		marker := filepath.Join(t.TempDir(), "launcher-pid")
+		launcher := newFakeLauncher(t, "echo $$ > '"+marker+"'\nexec /bin/sleep 30\n")
+		start := time.Now()
+		_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: grace, SystemdRun: launcher})
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"timed out discovering delegated holder", "holder did not exit", "launcher exit", "signal: killed"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("setup error missing %q: %v", want, err)
+			}
+		}
+		if strings.Contains(err.Error(), "drainer did not join") {
+			t.Fatalf("stalled launcher cleanup lost finiteness: %v", err)
+		}
+		if userManagerReachable(t) && strings.Contains(err.Error(), "not verified stopped") {
+			t.Fatalf("no unit existed; teardown must not report unit failures: %v", err)
+		}
+		if elapsed >= 5*grace {
+			t.Fatalf("stalled launcher cleanup not finite: %s (%v)", elapsed, err)
+		}
+		data, rerr := os.ReadFile(marker)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		assertDescendantGone(t, data)
+	})
+	t.Run("no_unit_teardown_quiet", func(t *testing.T) {
+		// Early launcher failure before any unit could exist must not add
+		// unit-teardown noise to the setup diagnostics.
+		launcher := newFakeLauncher(t, "echo 'no-unit sentinel' >&2\nexit 42\n")
+		_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: grace, SystemdRun: launcher})
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"no-unit sentinel", "exit status 42"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("setup error missing %q: %v", want, err)
+			}
+		}
+		if userManagerReachable(t) && strings.Contains(err.Error(), "not verified stopped") {
+			t.Fatalf("no unit existed; teardown must stay quiet: %v", err)
+		}
+	})
+	t.Run("unit_stop_failure_reported", func(t *testing.T) {
+		// A unit that verifies as still loaded/active after a failed stop is
+		// an explicit teardown failure carrying the observed state and stop
+		// evidence, never a silent pass.
+		fakeDir := t.TempDir()
+		script := "#!/bin/sh\n" +
+			"if [ \"$2\" = stop ]; then echo 'Failed to stop: injected unit failure' >&2\nexit 1\nfi\n" +
+			"echo loaded\n" +
+			"echo active\n"
+		if err := os.WriteFile(filepath.Join(fakeDir, "systemctl"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", fakeDir)
+		launcher := newFakeLauncher(t, "echo 'unit-failure sentinel' >&2\nexit 42\n")
+		start := time.Now()
+		_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: grace, SystemdRun: launcher})
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"not verified stopped", "state loaded/active", "injected unit failure", "exit status 42"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("teardown failure missing %q: %v", want, err)
+			}
+		}
+		if elapsed >= 5*grace {
+			t.Fatalf("unit-failure reporting not finite: %s (%v)", elapsed, err)
+		}
+	})
+	t.Run("unit_stop_timeout_bounded", func(t *testing.T) {
+		// An unresponsive systemctl must be cut at the stop/verify bounds and
+		// reported, never waited out.
+		fakeDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(fakeDir, "systemctl"), []byte("#!/bin/sh\nexec /bin/sleep 30\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", fakeDir)
+		launcher := newFakeLauncher(t, "echo 'timeout sentinel' >&2\nexit 42\n")
+		start := time.Now()
+		_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: grace, SystemdRun: launcher})
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"not verified stopped", "did not finish within", "exit status 42"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("bounded teardown failure missing %q: %v", want, err)
+			}
+		}
+		if elapsed >= 5*grace {
+			t.Fatalf("unresponsive systemctl teardown not finite: %s (%v)", elapsed, err)
+		}
+	})
 	t.Run("live_backend_close_clean", func(t *testing.T) {
 		rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
+		unit := rn.Summary().ScopeUnit
 		if err := rn.Close(); err != nil {
 			t.Fatalf("working backend close regressed: %v", err)
 		}
+		// A successful watchdog close must leave the real transient unit gone,
+		// not just the cgroup directory: the ordinary path keeps its semantics
+		// and the unit teardown remains verifiable.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			out, err := runUserSystemctl(time.Second, "show", unit, "--property=LoadState", "--property=ActiveState", "--value")
+			if err == nil {
+				if load, active, _ := strings.Cut(strings.TrimSpace(out), "\n"); unitStoppedStates(load, active) {
+					return
+				}
+				t.Fatalf("scope unit %s survives close: %s", unit, out)
+			}
+			if !time.Now().Before(deadline) {
+				t.Fatalf("scope unit %s state query failed: %v %s", unit, err, out)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 	})
+}
+
+// userManagerReachable reports whether a user service manager answers
+// systemctl --user queries, so teardown-quiet assertions only run where the
+// unit verification path is actually exercisable.
+func userManagerReachable(t *testing.T) bool {
+	t.Helper()
+	out, err := runUserSystemctl(5*time.Second, "show", fmt.Sprintf("garp-boundedrun-probe-%d.scope", os.Getpid()), "--property=LoadState", "--value")
+	return err == nil && strings.TrimSpace(out) != ""
 }
 func TestRunSetupFailureRefusesBeforeExec(t *testing.T) {
 	for _, mode := range []string{"closed", "poisoned", "invalid_leaf", "canceled"} {

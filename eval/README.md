@@ -197,8 +197,23 @@ buffer, and closing the owned read endpoint unblocks a drainer even when a
 descendant inherited the write end, so joining never waits indefinitely for
 EOF or the launcher process. A successful holder close may still report the
 watchdog's expected launcher exit status; that status alone is never a new
-failure. This is not a bound on the entire harness call: provenance
-hashing precedes the execution timer, and filesystem I/O (including evidence
+failure. Initialization failure also owns the launcher process and unit
+itself. The runner retains the launched systemd-run process; after the bounded
+holder wait, stderr-drain and unit-cleanup windows, a launcher that is still
+running is terminated and joined through the same single wait result (a
+launcher exiting late in those windows still contributes its exit status as
+evidence), and a launcher that cannot be reaped within the remaining bound is
+an explicit cleanup failure. When initialization fails before holder identity
+exists, no cgroup directory is known to watch, so the runner issues a bounded
+`systemctl --user stop` of exactly the transient unit name it generated at
+construction -- never a holder-supplied identity, so the stop can only ever
+target that one unit -- and verifies the unit's LoadState/ActiveState with a
+bounded query. systemd documents that `stop` fails when a unit is not loaded,
+so the stop exit status alone decides nothing: a unit that is not found,
+inactive or failed is gone, and any other or unverifiable state is reported
+with the observed state and stop evidence instead of hidden. This is not a
+bound on the entire harness call: provenance hashing precedes the execution
+timer, and filesystem I/O (including evidence
 writes) is not cancelable. Binary and input provenance sources must be regular,
 unchanged local files; symlinks to regular files are supported. Directories,
 FIFOs and devices are refused before hashing. On Linux, nonblocking open and a

@@ -26,6 +26,10 @@ type platformRunner struct {
 	unit, dir string
 	stdin     *os.File
 	exited    <-chan error
+	// launcher is the owned systemd-run process, retained after Start so a
+	// failed initialization can still terminate and reap it. exited remains
+	// the single wait result; terminateLauncher joins it instead of re-waiting.
+	launcher *exec.Cmd
 	// Launcher stderr capture, retained for setup diagnostics. diagPipe is the
 	// owned read endpoint; endDiagnostics joins diagDone before diagBuf fields
 	// are read (limitedBuffer single-writer contract).
@@ -181,6 +185,9 @@ func newPlatform(cfg Config) (b *platformRunner, err error) {
 		dw.Close()
 		return nil, fmt.Errorf("%w: start delegated scope: %v", ErrUnavailable, err)
 	}
+	// Retain the owned launcher so cleanup can terminate and reap it even when
+	// it never delivers holder identity; only b.exited ever calls Wait on it.
+	b.launcher = cmd
 	input.Close()
 	ow.Close()
 	dw.Close()
@@ -360,25 +367,123 @@ func (b *platformRunner) close(grace time.Duration) error {
 	err = errors.Join(err, b.endDiagnostics(grace, time.Since(start)))
 	if b.dir != "" {
 		err = errors.Join(err, waitScopeGone(b.dir, b.unit, max(time.Duration(0), grace-time.Since(start))))
+	} else {
+		// Initialization failed before holder identity: no cgroup directory
+		// is known to watch, so the exact generated unit name gets a bounded
+		// checked stop and verification instead.
+		err = errors.Join(err, b.stopGeneratedUnit(grace/2, grace/2))
 	}
-	b.retainLauncherExit()
+	err = errors.Join(err, b.terminateLauncher(grace/2))
 	return err
 }
 
-// retainLauncherExit records a launcher wait result that became available
-// during the bounded stderr-drain or scope-cleanup windows, never waiting for
-// it: a launcher can exit after the first holder wait times out but while a
-// descendant still holds the stderr write end open, and that exit evidence
-// must survive to setup diagnostics. A closed, drained channel means the
-// first wait already captured the result, so it is never overwritten.
-func (b *platformRunner) retainLauncherExit() {
+// terminateLauncher ends ownership of the launcher process after every bounded
+// cleanup window has run. It first re-checks the wait channel without
+// blocking: a launcher that exited during the stderr-drain or unit-cleanup
+// windows still contributes its exit result as evidence, and a closed, drained
+// channel means the first wait already captured the result, so it is never
+// overwritten and no signal is sent. Only a launcher still running at that
+// point is terminated and joined within a bound; one that cannot be reaped in
+// that window is an explicit failure, because an owned process outliving the
+// runner is a leak, not a diagnostic.
+func (b *platformRunner) terminateLauncher(join time.Duration) error {
+	if b.launcher == nil || b.launcher.Process == nil {
+		return nil
+	}
 	select {
 	case waitErr, ok := <-b.exited:
 		if ok {
 			b.launcherExit = waitErr
 		}
+		return nil
 	default:
 	}
+	if err := b.launcher.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return fmt.Errorf("terminate launcher: %w", err)
+	}
+	select {
+	case waitErr, ok := <-b.exited:
+		if ok {
+			b.launcherExit = waitErr
+		}
+		return nil
+	case <-time.After(join):
+		return fmt.Errorf("launcher pid %d did not exit within %s of termination; scope unit %s is not reaped", b.launcher.Process.Pid, join, b.unit)
+	}
+}
+
+// unitStoppedStates reports whether a systemctl show LoadState/ActiveState
+// pair proves the named unit holds no processes: a unit that is not found
+// (never loaded, or an unloaded transient), inactive, or failed is gone.
+func unitStoppedStates(load, active string) bool {
+	return load == "not-found" || active == "inactive" || active == "failed"
+}
+
+// runUserSystemctl runs one bounded systemctl --user invocation and returns its
+// combined output. Deadline expiry is reported instead of waited out: killing
+// the client cannot abort a manager-side stop, so callers verify afterwards.
+func runUserSystemctl(timeout time.Duration, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "systemctl", append([]string{"--user"}, args...)...).CombinedOutput()
+	if ctx.Err() != nil {
+		return string(out), fmt.Errorf("systemctl --user %s did not finish within %s", strings.Join(args, " "), timeout)
+	}
+	return string(out), err
+}
+
+func capSystemctlOutput(text string) string {
+	text = strings.TrimSpace(text)
+	if len(text) > 200 {
+		return text[:200] + "..."
+	}
+	return text
+}
+
+// stopGeneratedUnit performs the bounded, checked teardown of the transient
+// scope unit this runner itself named at construction. It runs only when
+// initialization failed before holder identity existed, so no cgroup directory
+// is available to watch. The only identity used is the generated unit name,
+// never holder output, and stopping exactly that unit can never target the
+// caller or shared cgroup domains. systemd documents that stop fails when a
+// unit is not loaded, so the stop exit status alone decides nothing: a bounded
+// verification of the unit's LoadState/ActiveState decides, treating units
+// that are not found, inactive or failed as gone, and anything else --
+// including a state that cannot be queried within the bound -- as an explicit
+// reported failure rather than hidden.
+func (b *platformRunner) stopGeneratedUnit(stopBudget, verifyBudget time.Duration) error {
+	stopOut, stopErr := runUserSystemctl(stopBudget, "stop", b.unit)
+	deadline := time.Now().Add(verifyBudget)
+	var load, active, stateOut string
+	var stateErr error
+	for {
+		stateOut, stateErr = runUserSystemctl(max(time.Duration(0), time.Until(deadline)), "show", b.unit, "--property=LoadState", "--property=ActiveState", "--value")
+		if stateErr == nil {
+			if lines := strings.Split(strings.TrimSpace(stateOut), "\n"); len(lines) == 2 {
+				load, active = lines[0], lines[1]
+				if unitStoppedStates(load, active) {
+					return nil
+				}
+			}
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(min(5*time.Millisecond, time.Until(deadline)))
+	}
+	var parts []string
+	if load != "" || active != "" {
+		parts = append(parts, fmt.Sprintf("state %s/%s", load, active))
+	} else if trimmed := capSystemctlOutput(stateOut); trimmed != "" {
+		parts = append(parts, fmt.Sprintf("state %s", trimmed))
+	}
+	if stateErr != nil {
+		parts = append(parts, fmt.Sprintf("state query: %v %s", stateErr, capSystemctlOutput(stateOut)))
+	}
+	if stopErr != nil {
+		parts = append(parts, fmt.Sprintf("stop: %v %s", stopErr, capSystemctlOutput(stopOut)))
+	}
+	return fmt.Errorf("scope unit %s not verified stopped%s", b.unit, strings.Join(parts, "; "))
 }
 
 // endDiagnostics ends launcher stderr capture and joins the drainer on every
