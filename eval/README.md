@@ -182,7 +182,19 @@ handoff. Choose private storage for sensitive argv, paths and output.
 Cleanup is checked: descendants are killed, leaves depopulated and removed,
 and the scope holder watchdog also reacts to parent death. Runs have finite
 termination grace (default 5s, execution/cleanup budget of wall time plus three
-grace periods). This is not a bound on the entire harness call: provenance
+grace periods). Scope setup keeps the same finiteness and stays diagnostic: an
+initialization failure retains a capped prefix of the launcher's (systemd-run)
+stderr (the profile stderr byte cap, with truncation marked) plus the
+launcher's actual exit error when it exited, joined into the `ErrUnavailable`
+failure, so a refused user-bus connection is visible in the error, session
+error fields and QA CLI status-2 output instead of only the missing holder
+identity. The runner owns the launcher stderr pipe: every cleanup path, setup
+and cleanup timeouts included, joins the capture drainer before reading the
+buffer, and closing the owned read endpoint unblocks a drainer even when a
+descendant inherited the write end, so joining never waits indefinitely for
+EOF or the launcher process. A successful holder close may still report the
+watchdog's expected launcher exit status; that status alone is never a new
+failure. This is not a bound on the entire harness call: provenance
 hashing precedes the execution timer, and filesystem I/O (including evidence
 writes) is not cancelable. Binary and input provenance sources must be regular,
 unchanged local files; symlinks to regular files are supported. Directories,

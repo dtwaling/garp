@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -419,6 +420,119 @@ func TestNewRefusesMissingKillPrimitive(t *testing.T) {
 	if !errors.Is(err, ErrUnavailable) {
 		t.Fatal(err)
 	}
+}
+
+// Fake launchers verify that initialization failures retain the launcher's
+// capped stderr prefix and actual exit error instead of only the missing
+// holder identity: a rejected user-bus connection, for example, must stay
+// visible in the ErrUnavailable failure.
+func TestNewSetupDiagnostics(t *testing.T) {
+	newFakeLauncher := func(t *testing.T, script string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "launcher")
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	grace := 250 * time.Millisecond
+	t.Run("exit_with_stderr", func(t *testing.T) {
+		launcher := newFakeLauncher(t, "echo 'Failed to connect to user bus: assessment sentinel' >&2\nexit 42\n")
+		_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: grace, SystemdRun: launcher})
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"holder did not report PID", "launcher stderr", "Failed to connect to user bus: assessment sentinel", "launcher exit", "exit status 42"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("setup error missing %q: %v", want, err)
+			}
+		}
+	})
+	t.Run("stderr_truncated_at_cap", func(t *testing.T) {
+		p := DefaultProfile()
+		p.StderrBytes = 64
+		text := "truncation-head:" + strings.Repeat("a", 256) + "truncation-tail"
+		launcher := newFakeLauncher(t, "printf '%s' '"+text+"' >&2\nexit 3\n")
+		_, err := New(Config{Profile: p, Concurrency: 1, Grace: grace, SystemdRun: launcher})
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatal(err)
+		}
+		want := "truncation-head:" + strings.Repeat("a", 64-len("truncation-head:"))
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("missing retained prefix: %v", err)
+		}
+		for _, over := range []string{"truncation-tail", strings.Repeat("a", 200)} {
+			if strings.Contains(err.Error(), over) {
+				t.Fatalf("retained launcher stderr exceeded cap: %v", err)
+			}
+		}
+		if !strings.Contains(err.Error(), "launcher stderr truncated at 64-byte cap") {
+			t.Fatalf("missing truncation marker: %v", err)
+		}
+	})
+	t.Run("partial_identity", func(t *testing.T) {
+		launcher := newFakeLauncher(t, "echo 4242\necho 'partial sentinel' >&2\nexit 7\n")
+		_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: grace, SystemdRun: launcher})
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"holder did not report cgroup", "partial sentinel", "exit status 7"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("setup error missing %q: %v", want, err)
+			}
+		}
+	})
+	t.Run("timeout_inherited_writer", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "writer-pid")
+		launcher := newFakeLauncher(t, "echo 'inherited-writer sentinel' >&2\nsleep 30 &\necho $! > '"+marker+"'\nexit 0\n")
+		start := time.Now()
+		_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: grace, SystemdRun: launcher})
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"timed out discovering delegated holder", "inherited-writer sentinel"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("setup error missing %q: %v", want, err)
+			}
+		}
+		if strings.Contains(err.Error(), "drainer did not join") {
+			t.Fatalf("joined cleanup lost finiteness: %v", err)
+		}
+		if elapsed >= 5*grace {
+			t.Fatalf("setup timeout cleanup not finite: %s (%v)", elapsed, err)
+		}
+		data, rerr := os.ReadFile(marker)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		pid, perr := strconv.Atoi(strings.TrimSpace(string(data)))
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		if kerr := syscall.Kill(pid, syscall.SIGKILL); kerr != nil {
+			t.Fatal(kerr)
+		}
+		assertDescendantGone(t, data)
+	})
+	t.Run("missing_executable", func(t *testing.T) {
+		_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: grace, SystemdRun: filepath.Join(t.TempDir(), "absent")})
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatal(err)
+		}
+		if !strings.Contains(err.Error(), "start delegated scope") {
+			t.Fatalf("missing-executable control changed: %v", err)
+		}
+		if strings.Contains(err.Error(), "launcher stderr") {
+			t.Fatalf("no launcher ran, diagnostics must be absent: %v", err)
+		}
+	})
+	t.Run("live_backend_close_clean", func(t *testing.T) {
+		rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
+		if err := rn.Close(); err != nil {
+			t.Fatalf("working backend close regressed: %v", err)
+		}
+	})
 }
 func TestRunSetupFailureRefusesBeforeExec(t *testing.T) {
 	for _, mode := range []string{"closed", "poisoned", "invalid_leaf", "canceled"} {

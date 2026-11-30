@@ -26,6 +26,15 @@ type platformRunner struct {
 	unit, dir string
 	stdin     *os.File
 	exited    <-chan error
+	// Launcher stderr capture, retained for setup diagnostics. diagPipe is the
+	// owned read endpoint; endDiagnostics joins diagDone before diagBuf fields
+	// are read (limitedBuffer single-writer contract).
+	diagPipe            *os.File
+	diagDone            <-chan error
+	diagBuf             *limitedBuffer
+	launcherExit        error
+	launcherStderr      string
+	launcherStderrTrunc bool
 }
 
 func (b *platformRunner) unitName() string { return b.unit }
@@ -146,27 +155,50 @@ func newPlatform(cfg Config) (b *platformRunner, err error) {
 		w.Close()
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
+	diag, dw, err := os.Pipe()
+	if err != nil {
+		input.Close()
+		w.Close()
+		output.Close()
+		ow.Close()
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
 	args := []string{"--user", "--scope", "--quiet", "--collect", "--unit=" + b.unit, "-p", "Delegate=yes", "-p", "OOMPolicy=continue", "-p", "MemoryAccounting=yes", "-p", "TasksAccounting=yes", "-p", "CPUAccounting=yes", "-p", fmt.Sprintf("MemoryMax=%d", int64(cfg.Concurrency)*cfg.Profile.MemoryBytes+(32<<20)), "-p", "MemorySwapMax=0", "-p", fmt.Sprintf("TasksMax=%d", cfg.Concurrency*cfg.Profile.MaxTasks+16), "--", "/bin/sh", "-c", watchdog}
 	cmd := exec.Command(cfg.SystemdRun, args...)
 	cmd.Stdin = input
 	cmd.Stdout = ow
-	cmd.Stderr = io.Discard
+	// Retain a capped stderr prefix so setup failures report the launcher's
+	// actual cause (for example a refused user-bus connection) instead of only
+	// the missing holder identity. Capture is capped by the resolved profile
+	// stderr limit and never triggers termination.
+	cmd.Stderr = dw
 	if err = cmd.Start(); err != nil {
 		input.Close()
 		w.Close()
 		output.Close()
 		ow.Close()
+		diag.Close()
+		dw.Close()
 		return nil, fmt.Errorf("%w: start delegated scope: %v", ErrUnavailable, err)
 	}
 	input.Close()
 	ow.Close()
+	dw.Close()
 	exited := make(chan error, 1)
 	b.exited = exited
 	go func() { exited <- cmd.Wait(); close(exited) }()
+	// The drainer writes exactly one stream into the capped buffer; its fields
+	// are read only after diagDone joins (limitedBuffer contract). endDiagnostics
+	// owns diag and closes it to unblock the drainer on every failure path.
+	// Capture the buffer through a local: the failure path below clears b.
+	diagDone := make(chan error, 1)
+	diagBuf := &limitedBuffer{capBytes: cfg.Profile.StderrBytes}
+	b.diagPipe, b.diagDone, b.diagBuf = diag, diagDone, diagBuf
+	go func() { _, e := io.Copy(diagBuf, diag); diagDone <- e }()
 	defer output.Close()
 	defer func() {
 		if err != nil {
-			err = fmt.Errorf("%w: %v", ErrUnavailable, errors.Join(err, b.close(cfg.Grace)))
+			err = fmt.Errorf("%w: %v", ErrUnavailable, errors.Join(err, b.close(cfg.Grace), b.launcherDiagnostics()))
 			b = nil
 		}
 	}()
@@ -317,14 +349,79 @@ func (b *platformRunner) close(grace time.Duration) error {
 	start := time.Now()
 	err := b.stdin.Close()
 	select {
-	case <-b.exited:
+	case waitErr, _ := <-b.exited:
+		// Retain the actual launcher exit error for setup diagnostics. A
+		// successful close may still report the holder's expected exit status
+		// (the watchdog kills its own scope), so this is evidence, not failure.
+		b.launcherExit = waitErr
 	case <-time.After(grace):
 		err = errors.Join(err, fmt.Errorf("holder did not exit; run systemctl --user stop %s", b.unit))
 	}
+	err = errors.Join(err, b.endDiagnostics(grace, time.Since(start)))
 	if b.dir != "" {
 		err = errors.Join(err, waitScopeGone(b.dir, b.unit, max(time.Duration(0), grace-time.Since(start))))
 	}
 	return err
+}
+
+// endDiagnostics ends launcher stderr capture and joins the drainer on every
+// cleanup path, setup and cleanup timeouts included. The runner owns the read
+// endpoint: closing it fails an outstanding read, so a drainer blocked by a
+// launcher or descendant still holding the write end open (no EOF) joins
+// instead of waiting indefinitely for EOF or the launcher process. Buffer
+// fields are read only after the drainer joined, honoring the limitedBuffer
+// single-writer contract. The natural-EOF window keeps at least half the
+// grace so diagnostics already written by an exited launcher still propagate
+// before a forced close; the forced join then gets a full grace, mirroring
+// the execution cleanup budget of at most three grace periods. Copy results
+// are not failures: stderr is diagnostics, and a forced close naturally
+// yields an expected file-already-closed error.
+func (b *platformRunner) endDiagnostics(grace, spent time.Duration) error {
+	if b.diagDone == nil {
+		return nil
+	}
+	select {
+	case <-b.diagDone:
+	case <-time.After(max(max(time.Duration(0), grace-spent), grace/2)):
+		if err := b.diagPipe.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			return err
+		}
+		select {
+		case <-b.diagDone:
+		case <-time.After(grace):
+			return fmt.Errorf("launcher stderr drainer did not join within %s", grace)
+		}
+	}
+	b.launcherStderr = string(b.diagBuf.Bytes())
+	b.launcherStderrTrunc = b.diagBuf.truncated
+	if err := b.diagPipe.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+		return err
+	}
+	return nil
+}
+
+// launcherDiagnostics formats retained launcher evidence for an
+// initialization failure: the capped stderr prefix (truncation marked with the
+// cap) and the actual launcher exit error when the launcher exited. It
+// returns nil when neither carries information, so successful initialization
+// is unaffected and a holder that kills its own scope can never turn a
+// successful close into a failure solely through its expected launcher exit
+// status. Call it only after close joined the capture drainer.
+func (b *platformRunner) launcherDiagnostics() error {
+	var parts []string
+	if text := strings.TrimSpace(b.launcherStderr); text != "" {
+		if b.launcherStderrTrunc {
+			text = fmt.Sprintf("%s [launcher stderr truncated at %d-byte cap]", text, b.diagBuf.capBytes)
+		}
+		parts = append(parts, fmt.Sprintf("launcher stderr: %q", text))
+	}
+	if b.launcherExit != nil {
+		parts = append(parts, fmt.Sprintf("launcher exit: %v", b.launcherExit))
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return errors.New(strings.Join(parts, "; "))
 }
 func readCounters(dir, name string) (map[string]uint64, error) {
 	data, err := os.ReadFile(filepath.Join(dir, name))
