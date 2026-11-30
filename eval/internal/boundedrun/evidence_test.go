@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -230,5 +231,101 @@ func TestEvidenceOutputRefusesOverwrite(t *testing.T) {
 	data, err = os.ReadFile(filepath.Join(dir, "run-2.stdout"))
 	if err != nil || string(data) != "next" {
 		t.Fatalf("next output = %q, %v", data, err)
+	}
+}
+
+// currentUmask reports the process umask read-only (Linux /proc/self/status),
+// so permission assertions can be exact without the process-global umask
+// mutation that would race with parallel tests.
+func currentUmask() (os.FileMode, bool) {
+	data, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if v, ok := strings.CutPrefix(line, "Umask:"); ok {
+			m, err := strconv.ParseUint(strings.TrimSpace(v), 8, 32)
+			if err != nil {
+				return 0, false
+			}
+			return os.FileMode(m), true
+		}
+	}
+	return 0, false
+}
+
+// checkPerm asserts path carries exactly a requested creation mode after the
+// process umask. When the umask is unreadable (non-Linux), it asserts only
+// that umask never added bits, since umask can only clear them.
+func checkPerm(t *testing.T, path string, requested os.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	perm := info.Mode().Perm()
+	if umask, ok := currentUmask(); ok {
+		if want := requested &^ umask; perm != want {
+			t.Errorf("%s mode = %o, want %o (requested %o, umask %o)", path, perm, want, requested, umask)
+		}
+		return
+	}
+	if perm&^requested != 0 {
+		t.Errorf("%s mode = %o exceeds requested %o", path, perm, requested)
+	}
+}
+
+func TestEvidenceNewDirectoriesPrivate(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "parents", "nested", "evidence")
+	ev, err := OpenEvidence(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ev.Write(Record{Label: "query", Binary: "reader"}, []byte("out"), []byte("err")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ev.WriteSession(SessionSummary{Profile: DefaultProfile(), ExitCode: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ev.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The leaf directory and every parent OpenEvidence had to create are
+	// owner-only; retained stream files and the JSONL/session files stay 0644
+	// behind the private directory.
+	for _, d := range []string{filepath.Join(base, "parents"), filepath.Join(base, "parents", "nested"), dir} {
+		checkPerm(t, d, 0700)
+	}
+	for _, f := range []string{"evidence.jsonl", "run-1.stdout", "run-1.stderr", "session.json"} {
+		checkPerm(t, filepath.Join(dir, f), 0644)
+	}
+	if _, err := OpenEvidence(dir, false); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("reopen = %v", err)
+	}
+}
+
+func TestEvidenceExistingDirectoryPermissionsPreserved(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "evidence")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	ev, err := OpenEvidence(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ev.Write(Record{Label: "query", Binary: "reader"}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := ev.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A caller-owned directory keeps its own permissions; OpenEvidence only
+	// governs directories it creates itself.
+	checkPerm(t, dir, 0755)
+	checkPerm(t, filepath.Join(dir, "evidence.jsonl"), 0644)
+	if _, err := OpenEvidence(dir, false); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("reopen = %v", err)
 	}
 }

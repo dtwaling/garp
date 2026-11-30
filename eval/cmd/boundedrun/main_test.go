@@ -267,6 +267,70 @@ func TestBatchRefusesSpecialProvenance(t *testing.T) {
 	}
 }
 
+func TestEvidenceDirectoryPermissions(t *testing.T) {
+	// dirPermPrivate asserts a newly created evidence directory grants no
+	// group or other access, which holds under any umask because OpenEvidence
+	// requests owner-only permission bits.
+	dirPermPrivate := func(t *testing.T, dir string) {
+		t.Helper()
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm&0077 != 0 {
+			t.Errorf("evidence directory %s mode = %o, want owner-only", dir, perm)
+		}
+	}
+	refuse := []string{"-systemd-run", "/nonexistent/systemd-run", "--", "dummy"}
+	t.Run("default-under-tmpdir", func(t *testing.T) {
+		tmp := t.TempDir()
+		t.Setenv("TMPDIR", tmp)
+		var stderr bytes.Buffer
+		if code := run(refuse, &stderr); code != 2 {
+			t.Fatalf("exit %d: %s", code, &stderr)
+		}
+		matches, err := filepath.Glob(filepath.Join(tmp, "garp-boundedrun-*"))
+		if err != nil || len(matches) != 1 {
+			t.Fatalf("default evidence directories = %v, %v", matches, err)
+		}
+		dirPermPrivate(t, matches[0])
+		session(t, matches[0], 2)
+	})
+	t.Run("explicit-new-path", func(t *testing.T) {
+		dir := t.TempDir()
+		ev := filepath.Join(dir, "ev")
+		var stderr bytes.Buffer
+		if code := run(append([]string{"-evidence", ev}, refuse...), &stderr); code != 2 {
+			t.Fatalf("exit %d: %s", code, &stderr)
+		}
+		dirPermPrivate(t, ev)
+		session(t, ev, 2)
+	})
+	t.Run("explicit-existing-directory", func(t *testing.T) {
+		dir := t.TempDir()
+		ev := filepath.Join(dir, "ev")
+		if err := os.Mkdir(ev, 0755); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.Stat(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		if code := run(append([]string{"-evidence", ev}, refuse...), &stderr); code != 2 {
+			t.Fatalf("exit %d: %s", code, &stderr)
+		}
+		after, err := os.Stat(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Mode().Perm() != before.Mode().Perm() {
+			t.Errorf("existing evidence directory mode = %o, want unchanged %o", after.Mode().Perm(), before.Mode().Perm())
+		}
+		session(t, ev, 2)
+	})
+}
+
 func TestInvalidCLI(t *testing.T) {
 	for i, args := range [][]string{{}, {"-expect", "bogus", "--", "dummy"}, {"-batch", "missing", "--", "dummy"}, {"-concurrency", "0", "--", "dummy"}} {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {

@@ -203,8 +203,11 @@ completed, so aborted runs retain the identities verified so far while never
 claiming a loaded-but-unverified corpus; setup refusal and the QA CLI omit it.
 Eval defaults to gitignored
 `<out>.evidence/<UTC>-<pid>/`; pool and QA defaults use temporary directories.
-Copy receipts and raw evidence out of expiring scratch to durable storage before
-handoff. Choose private storage for sensitive argv, paths and output.
+A missing evidence directory -- including every newly created parent -- is
+created owner-only (0700, subject to umask); a pre-existing evidence directory
+keeps its own permissions, so callers passing one choose its privacy for
+sensitive argv, paths and output. Copy receipts and raw evidence out of
+expiring scratch to durable storage before handoff.
 
 Cleanup is checked: descendants are killed, leaves depopulated and removed,
 and the scope holder watchdog also reacts to parent death. Runs have finite

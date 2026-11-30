@@ -14,11 +14,13 @@ import (
 
 // Record is the common per-execution JSONL contract. Result is flattened so
 // outcome and binary_sha256 remain top-level fields. Environment values are
-// deliberately not persisted. Args and paths may identify inputs: callers must
-// choose an appropriately private evidence directory when handling sensitive data.
-// Sequence and stream filenames are owned by Evidence, not the runner's leaf
-// counter: concurrent runs are numbered in Write order, starting at 1. LeafCgroup
-// separately identifies the execution boundary. Failed writes consume a sequence.
+// deliberately not persisted. Args and paths may identify inputs: OpenEvidence
+// creates new evidence directories owner-only, but callers passing a
+// pre-existing directory remain responsible for its privacy when handling
+// sensitive data. Sequence and stream filenames are owned by Evidence, not the
+// runner's leaf counter: concurrent runs are numbered in Write order, starting
+// at 1. LeafCgroup separately identifies the execution boundary. Failed writes
+// consume a sequence.
 type Record struct {
 	Sequence uint64   `json:"sequence"`
 	Label    string   `json:"label"`
@@ -99,8 +101,15 @@ type Evidence struct {
 	closeErr   error
 }
 
+// OpenEvidence creates a missing evidence directory -- including every parent
+// it has to create -- with owner-only permissions (0700, subject to the
+// process umask), because evidence records argv, paths and retained output.
+// A directory that already exists keeps its own permissions: callers passing
+// a pre-existing directory remain responsible for its privacy. The JSONL and
+// session files are written 0644 inside the directory and are never
+// overwritten (O_EXCL); reopening an evidence directory fails.
 func OpenEvidence(dir string, keepOutput bool) (*Evidence, error) {
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
 	f, err := os.OpenFile(filepath.Join(dir, "evidence.jsonl"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
