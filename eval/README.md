@@ -7,8 +7,9 @@ metrics and informational timing in [v0.10.0.md](results/v0.10.0.md).
 
 ## How to run
 
-Run these targets from the repository root on Linux or macOS, with Go (see
-`go.mod`), POSIX make, git, tar, and ripgrep (`rg`) on PATH:
+Run these targets from the repository root with Go (see `go.mod`), POSIX
+make, git, tar, and ripgrep (`rg`) on PATH. Evaluation requires Linux cgroup
+v2 containment; see the runtime prerequisites below:
 
 ```sh
 make eval-fetch     # Network allowed: pinned corpora, Go modules, previous binary
@@ -42,10 +43,12 @@ not removed and still fail the runner's universe check. Run only one fetch at
 a time per cache, and do not evaluate that cache while a fetch is in progress.
 
 The built `bin/eval-harness` returns **0** for a pass, **1** for a quality
-regression, and **2** for a harness/setup error (missing rg, bad query, corrupt
-corpus, stale/missing baseline, timeout, etc.). On recipe failure, make prints
-`eval: harness exit <status> (1 = quality regression, 2 = harness or setup error)`.
-GNU make itself returns **2 for either failure**, not the harness's 1/2;
+regression, **2** for a harness/setup/cleanup or unsupported-backend error, and
+**3** for a resource-limit abort. A breach kills and reaps the child tree and
+writes evidence, not partial `.json`/`.md` score reports. Use a fresh output
+prefix: older files do not prove this run completed. The make diagnostic
+distinguishes regression, setup error and resource-limit abort.
+GNU make itself returns **2 for any recipe failure**, not the harness's 1/2/3;
 success returns 0. Build failures can precede the harness status line. The
 built binary, rather than `go run`, preserves exact harness exit codes.
 
@@ -57,6 +60,105 @@ individual query rank changes are informational. A passing run prints
 Outputs are `results/latest.json` and `results/latest.md`, both gitignored.
 JSON has stable ordering, six-decimal metrics, no absolute cache paths, and no
 timing; markdown includes machine-dependent timing and unjudged paths.
+
+## Bounded subprocess execution and adversarial QA
+
+`make eval`, `make eval-or`, `make eval-baseline` and `bin/boundedrun` require
+unified cgroup v2 at `/sys/fs/cgroup`, `systemd-run --user`, and delegated
+`cpu`, `memory` and `pids` controllers. Linux >= 6.1 is guidance (for
+`pids.peak`; `memory.peak` requires 5.19, `cgroup.kill` 5.14 and
+`clone3(CLONE_INTO_CGROUP)` 5.7), not a version-string acceptance test.
+Inspect delegation with:
+
+```sh
+cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers
+```
+
+Runtime capability discovery is authoritative: before a target starts, the
+runner checks required files, atomic cgroup placement, a live `cgroup.kill`
+self-test, and sibling kill-domain isolation from the caller and
+`hermes-gateway.service`. Unsupported/non-delegated hosts fail closed with
+exit 2, never an unbounded fallback. Ordinary root `make test` and non-backend
+unit tests remain available without claiming a sandbox. For acceptance use
+`GARP_REQUIRE_BOUNDEDRUN=1 go test -race -count=1 -v ./...` inside `eval/`:
+missing live containment must fail, not skip. Pass synthetic isolation tests
+before attempting a historical hostile-input negative control.
+
+The **initial proposed engineering defaults, not measured acceptance results**,
+are 512 MiB memory, zero swap, 32 tasks (processes and threads), 1 CPU,
+30 seconds wall time, 8 MiB stdout and 1 MiB stderr per execution. Swap is
+fixed at zero. All overrides must be positive and finite; CPU bandwidth is
+0.01..256 CPUs. No zero/unlimited inheritance is supported. For example:
+
+```sh
+make eval EVAL_LIMITS='-limit-memory-mib 512 -limit-tasks 32 -limit-cpus 1 -limit-wall 30s -limit-stdout-kib 8192 -limit-stderr-kib 1024'
+make boundedrun
+bin/boundedrun -evidence "$TMPDIR/reader-evidence" -source poppler-pdftotext \
+  -fixture "$TMPDIR/input.pdf" -expect exited \
+  -limit-memory-mib 512 -limit-tasks 32 -limit-cpus 1 -limit-wall 30s \
+  -limit-stdout-kib 8192 -limit-stderr-kib 1024 \
+  -- pdftotext -layout "$TMPDIR/input.pdf" -
+```
+
+Use a new evidence directory for each invocation. The QA CLI retains capped
+stdout/stderr in files, not as forwarded terminal output. `-fixture` is
+repeatable; `-source` and `-label` identify provenance. `-expect exited`
+matches normal exits including nonzero parser rejection: inspect `exit_code`
+and retained output separately before claiming product success.
+
+For a batch, put one JSON object per line in a scratch JSONL file (absolute
+paths recommended), then run `bin/boundedrun -batch <file> -concurrency 1`
+with the same explicit `-limit-*` flags and a fresh `-evidence` directory:
+
+```json
+{"label":"reader","source":"poppler","argv":["pdftotext","-layout","/absolute/input.pdf","-"],"dir":"/absolute/scratch","fixtures":["/absolute/input.pdf"],"expect":"exited"}
+```
+
+Concurrency is 1 by default, bounded to 1..64; eval uses 1. The shared scope
+limits aggregate memory to `concurrency * memory_bytes + 32 MiB` and tasks to
+`concurrency * max_tasks + 16`, with zero swap. CPU bandwidth is per leaf.
+An explicitly expected limit (for example `-expect memory_limit` for a pinned
+historical control) prints `NEGATIVE CONTROL ... not a product success` and
+remains visibly classified in evidence. The CLI returns 0 only when all
+expectations match and cleanup succeeds, 1 for non-limit mismatch, 2 for
+setup/cleanup/evidence errors, and 3 for an unexpected resource breach.
+On that breach it cancels in-flight entries and stops dispatching queued
+entries; it never retries or raises limits. External agent dispatchers may
+have their own task-retry policies: those do not authorize rerunning hostile
+commands or bypassing this runner with legacy `Popen`/`exec.Command` wrappers.
+
+All historical baselines, adversarial/unverified inputs and external reference
+tools must use this runner (eval routes candidate, previous, rg and version
+probes through the shared library). Compare variants under identical explicit
+profiles; never execute an archived unbounded eval harness. Placement under
+`eval/internal/boundedrun` reflects evaluation ownership, not a general ban on
+cross-module internal imports. The audited non-hostile exemptions are trusted
+local git metadata/archive reads in fetch tooling and its tests, `go build`
+in developer tests, and working-tree CLI/junction tests on tiny synthetic temp
+directories. These exemptions do not extend to historical binaries or hostile
+fixtures.
+
+Evidence is append-only `evidence.jsonl` plus exclusive `session.json`; existing
+files are never overwritten. Each record includes `sequence`, label/source,
+argv, binary/input SHA-256s, expected/actual outcome, launch status, exit/signal,
+profile, elapsed nanoseconds, memory peak/events, task peak/events, CPU stats,
+backend/scope/leaf identifiers, truncation flags and retained stream filenames.
+Sequence correlates stream files in completion/write order, not concurrent
+batch input order. Session fields include profile, concurrency, runs, peaks,
+backend/scope, final harness exit and errors. Eval defaults to gitignored
+`<out>.evidence/<UTC>-<pid>/`; pool and QA defaults use temporary directories.
+Copy receipts and raw evidence out of expiring scratch to durable storage before
+handoff. Choose private storage for sensitive argv, paths and output.
+
+Cleanup is checked: descendants are killed, leaves depopulated and removed,
+and the scope holder watchdog also reacts to parent death. Runs have finite
+termination grace (default 5s, return bound wall time plus three grace periods).
+Termination failure poisons the runner; a lingering scope produces an actionable
+cleanup error rather than permission to continue. Check process status and
+stderr as well as session JSON: a late evidence-close error cannot rewrite the
+exclusive session file, but changes process status to 2 unless already 3.
+Resource breaches abort eval without scoring them as misses or publishing
+partial reports; ordinary non-limit garp exits/signals retain scored-miss semantics.
 
 ## How to add a query
 
@@ -171,7 +273,11 @@ Independent readers used for authoring and confirmed by the second judge:
 | EML | Python 3.12.3 stdlib `email` | `BytesParser(policy=policy.default)` and `get_body` |
 | TXT, HTML, XML, CSV, code | Raw-byte file reading | Read original bytes; line anchors count LF, without extraction |
 
-Readers are authoring/judging tools, **not harness dependencies**. Probe every
+Readers are authoring/judging tools, **not harness dependencies**. Run external
+readers (including `pdftotext`, `soffice --headless`, and Python `olefile`/`email`
+helpers) through `bin/boundedrun` for hostile or unverified files, including
+their version probes. Use scratch output directories, explicit finite profiles,
+and `-fixture` to record input hashes. Probe every
 reader on a cached file before labeling. If missing, a Python dependency may
 be installed in a scratch virtual environment; never alter host prefixes.
 If no independent reader works for a required format, stop that authoring
@@ -458,7 +564,8 @@ pin/hash mismatches fail loudly. Sources are not mirrored.
 
 ## Measured runtime and host
 
-A full `make eval EVAL_CACHE=<scratch-cache>` took **254.42 seconds wall time**
+This measurement predates bounded subprocess execution; it is not a containment
+benchmark. A full `make eval EVAL_CACHE=<scratch-cache>` took **254.42 seconds wall time**
 with `/usr/bin/time -p`, including builds, integrity verification, indexes,
 all 84 queries across four systems, scoring and reporting. It ran after
 fetching and recording the baseline on host `trogdor`: Intel Core i7-11850H
@@ -469,9 +576,14 @@ a runtime guarantee; caches, host load, and extraction cost affect it.
 There is **one timed pass per system/query**, not the design's original
 warm-up plus timed pass. Corpus SHA-256 verification reads every file first;
 a full garp warm-up would be largely redundant, and garp's `FADV_DONTNEED`
-can evict pages after reading. Process timings are start-to-exit (all rg
-stages summed); BM25 query timing excludes its separately reported index
-build. Timing is informational and omitted from deterministic JSON.
+can evict pages after reading. Bounded-run elapsed times include per-run
+containment work, not just product search (all rg stages summed); BM25 query
+timing excludes its separately reported index build. Report containment
+setup/cleanup overhead and host environment separately from product timings,
+using the Markdown `### bounded execution` block and `evidence.jsonl`. These
+records do not isolate pure search time. Compare variants only under identical
+explicit finite profiles: memory caps and CPU throttling can change wall time.
+Timing is informational and omitted from deterministic JSON.
 
 ## Known limitations
 
@@ -479,7 +591,11 @@ build. Timing is informational and omitted from deterministic JSON.
   Gold files with zero extracted tokens (extraction failures)
   are exempt from the `single` presence check and remain honest misses, so the
   check cannot catch a wrong label on such a file.
-- Linux/macOS tooling is required; Windows `make eval` support is not provided.
+- Corpus evaluation and adversarial QA require the Linux backend described above; macOS,
+  Windows and non-delegated hosts fail closed, without an unbounded fallback.
+  Containment is resource isolation, not filesystem/network security sandboxing.
+  In-process harness work (including BM25 extraction) is not sandboxed; do not
+  feed arbitrary hostile corpora to it instead of the bounded QA CLI.
 - rg numbers depend on the installed rg version, recorded in JSON, and are
   never gated. rg scans original bytes with its default binary handling,
   whereas BM25 shares garp's extraction and therefore isolates ranking, not
@@ -488,7 +604,8 @@ build. Timing is informational and omitted from deterministic JSON.
   and tokens use normalized stdout, including normalization of the echoed
   root; see the precise contract above. They are not raw cache-path costs.
 - GNU make's failure exit is 2; use the harness status line or invoke the
-  built binary when distinguishing regression 1 from setup error 2.
+  built binary when distinguishing regression 1, setup/cleanup error 2 and
+  resource-limit abort 3.
 - One timed pass is not a statistical performance benchmark. Timing and token
   costs are reported, not gated.
 - Pooled judgments are not exhaustive corpus relevance labels. Unjudged files
