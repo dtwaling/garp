@@ -181,6 +181,27 @@ func TestUnifiedRootView(t *testing.T) {
 			"28 33 0:25 / /sys rw - sysfs sysfs rw\n" +
 			"37 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n" +
 			"27 33 8:2 /other/root / rw - ext4 /dev/sda2 rw\n", true},
+		// The namespace root may legitimately report itself as its own parent
+		// -- the sentinel proc_pid_mountinfo(5) field (2) permits for the
+		// root of the mount namespace's mount tree -- and that self-relation
+		// is not a stacked edge, so a complete native hierarchy under a
+		// self-parented root stays admitted. A self-parented mount anywhere
+		// else, an overmount over the self-parented root, and a
+		// self-parented root the chain does not actually traverse are all
+		// refused.
+		{"namespace_root_self_parent", initCgroupNS, "33 33 252:1 / / rw,relatime - ext4 /dev/mapper/root rw\n" +
+			"28 33 0:25 / /sys rw - sysfs sysfs rw\n" +
+			"37 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n", false},
+		{"covering_mount_over_self_parented_root", initCgroupNS, "33 33 252:1 / / rw,relatime - ext4 /dev/mapper/root rw\n" +
+			"28 33 0:25 / /sys rw - sysfs sysfs rw\n" +
+			"37 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n" +
+			"27 33 8:2 /other/root / rw - ext4 /dev/sda2 rw\n", true},
+		{"self_parented_mount_off_root_path", initCgroupNS, "33 2 252:1 / / rw,relatime - ext4 /dev/mapper/root rw\n" +
+			"28 28 0:25 / /sys rw - sysfs sysfs rw\n" +
+			"37 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n", true},
+		{"self_parented_root_off_chain", initCgroupNS, "33 33 252:1 / / rw,relatime - ext4 /dev/mapper/root rw\n" +
+			"28 523 0:25 / /sys rw - sysfs sysfs rw\n" +
+			"37 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n", true},
 		{"stacked_complete_cgroup2_topmost", initCgroupNS, nativeMounts + "524 37 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n", false},
 		{"ambiguous_stack_at_unified", initCgroupNS, nativeMounts + "525 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n", true},
 		{"duplicate_mount_id", initCgroupNS, nativeMounts + "37 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n", true},
@@ -321,6 +342,55 @@ func TestRunRefusesTruncatedStackMount(t *testing.T) {
 	}
 	if _, statErr := os.Stat(marker); statErr == nil {
 		t.Fatal("marker exists: refused work still launched")
+	}
+}
+
+// selfParentedNativeMounts is a complete native unified hierarchy whose
+// namespace root reports itself as its own parent -- the sentinel
+// proc_pid_mountinfo(5) field (2) permits for the root of the mount
+// namespace's mount tree, which is not a stacked-mount edge.
+const selfParentedNativeMounts = "33 33 252:1 / / rw,relatime - ext4 /dev/mapper/root rw\n" +
+	"28 33 0:25 / /sys rw,relatime - sysfs sysfs rw\n" +
+	"37 28 0:31 / /sys/fs/cgroup rw,relatime - cgroup2 cgroup2 rw\n"
+
+// A complete native hierarchy whose namespace root reports itself as its own
+// parent -- the sentinel proc_pid_mountinfo(5) permits for the root of the
+// mount namespace's mount tree -- must not be mistaken at the initialization
+// guard for an unresolvable stack: the launcher must actually start.
+func TestNewAdmitsSelfParentedNamespaceRoot(t *testing.T) {
+	pointRootViewAt(t, initCgroupNS, selfParentedNativeMounts)
+	dir := t.TempDir()
+	marker, launcher := filepath.Join(dir, "launcher-started"), filepath.Join(dir, "launcher")
+	script := "#!/bin/sh\nprintf started > '" + marker + "'\nexit 23\n"
+	if err := os.WriteFile(launcher, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// The root-view gate refuses before the launcher process exists, so a
+	// present marker proves admission; the launcher's deliberate nonzero
+	// exit then fails holder-identity setup, which this test does not assert.
+	_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: 100 * time.Millisecond, SystemdRun: launcher})
+	if _, statErr := os.Stat(marker); statErr != nil {
+		t.Fatalf("complete self-parented native topology blocked launcher startup: %v (%v)", statErr, err)
+	}
+	if err != nil && strings.Contains(err.Error(), "mount stack") {
+		t.Fatalf("complete self-parented native topology refused: %v", err)
+	}
+}
+
+// The same self-parented native root must admit at the per-execution guard:
+// an initialized runner must launch the benign marker target.
+func TestRunAdmitsSelfParentedNamespaceRoot(t *testing.T) {
+	rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
+	pointRootViewAt(t, initCgroupNS, selfParentedNativeMounts)
+	marker := filepath.Join(t.TempDir(), "target-started")
+	spec := helperSpec("marker")
+	spec.Env = append(spec.Env, "BOUNDED_MARKER="+marker)
+	res, err := rn.Run(context.Background(), spec)
+	if !res.Launched || err != nil {
+		t.Fatalf("complete self-parented native topology blocked benign target: launched=%t outcome=%s err=%v", res.Launched, res.Outcome, err)
+	}
+	if _, statErr := os.Stat(marker); statErr != nil {
+		t.Fatalf("marker missing after admitted launch: %v", statErr)
 	}
 }
 

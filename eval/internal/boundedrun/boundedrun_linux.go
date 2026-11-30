@@ -94,7 +94,11 @@ type mountEntry struct {
 // reaches at that path -- is the one no sibling lists as its parent. Numeric
 // mount IDs are never consulted for ordering: the kernel allocates them from
 // a reusable pool and frees them on unmount, so their numeric order carries
-// no information. A stack that does not resolve to exactly one topmost mount
+// no information. A mount whose parent ID equals its own ID is not a stacked
+// edge: proc_pid_mountinfo(5) field (2) permits that self-relation for the
+// root of the mount namespace's mount tree, and the namespace root does not
+// overmount itself, so a self-parent edge never excludes a mount from being
+// topmost. A stack that does not resolve to exactly one topmost mount
 // cannot be classified and is reported as unresolvable.
 func topmostAt(stacked []*mountEntry) (*mountEntry, bool) {
 	if len(stacked) == 0 {
@@ -102,7 +106,9 @@ func topmostAt(stacked []*mountEntry) (*mountEntry, bool) {
 	}
 	below := make(map[int]bool, len(stacked))
 	for _, m := range stacked {
-		below[m.parent] = true
+		if m.parent != m.id {
+			below[m.parent] = true
+		}
 	}
 	var top []*mountEntry
 	for _, m := range stacked {
@@ -140,7 +146,11 @@ func topmostAt(stacked []*mountEntry) (*mountEntry, bool) {
 // the snapshot after unshare or pivot_root, and mountinfo is the kernel's
 // complete enumeration of the namespace, so no unlisted mount exists to
 // cover anything -- while every listed ancestor-path mount is still
-// verified. Chain mounts that do not live on the unified path, cyclic
+// verified. The chain may likewise end at a self-parented mount at /, the
+// namespace-root sentinel proc_pid_mountinfo(5) field (2) permits for the
+// root of the mount namespace's mount tree: it is not a stacked edge, while
+// a self-parented mount at any other path is refused. Chain mounts that do
+// not live on the unified path, cyclic
 // parent relations, and unparseable or duplicate-ID entries are refused
 // rather than classified.
 //
@@ -259,7 +269,10 @@ func checkUnifiedRootView() error {
 	// the stated mountpoints inconsistent, and a cycle cannot exist in real
 	// mount state. The chain may end at an unlisted parent, which is not a
 	// covering risk: mountinfo enumerates the whole namespace, and every
-	// listed ancestor-path mount is verified below.
+	// listed ancestor-path mount is verified below. It may equally end at a
+	// self-parented mount at /, the namespace-root sentinel rather than a
+	// stacked edge; the check below refuses a self-parented mount at any
+	// other path.
 	chain := map[int]bool{effective.id: true}
 	cur := effective
 	for cur.parent != cur.id {
