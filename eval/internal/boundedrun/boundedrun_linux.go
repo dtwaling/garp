@@ -361,7 +361,24 @@ func (b *platformRunner) close(grace time.Duration) error {
 	if b.dir != "" {
 		err = errors.Join(err, waitScopeGone(b.dir, b.unit, max(time.Duration(0), grace-time.Since(start))))
 	}
+	b.retainLauncherExit()
 	return err
+}
+
+// retainLauncherExit records a launcher wait result that became available
+// during the bounded stderr-drain or scope-cleanup windows, never waiting for
+// it: a launcher can exit after the first holder wait times out but while a
+// descendant still holds the stderr write end open, and that exit evidence
+// must survive to setup diagnostics. A closed, drained channel means the
+// first wait already captured the result, so it is never overwritten.
+func (b *platformRunner) retainLauncherExit() {
+	select {
+	case waitErr, ok := <-b.exited:
+		if ok {
+			b.launcherExit = waitErr
+		}
+	default:
+	}
 }
 
 // endDiagnostics ends launcher stderr capture and joins the drainer on every
@@ -402,14 +419,23 @@ func (b *platformRunner) endDiagnostics(grace, spent time.Duration) error {
 
 // launcherDiagnostics formats retained launcher evidence for an
 // initialization failure: the capped stderr prefix (truncation marked with the
-// cap) and the actual launcher exit error when the launcher exited. It
+// cap, whitespace-only prefixes still reported as present) and the actual
+// launcher exit error when the launcher exited. It
 // returns nil when neither carries information, so successful initialization
 // is unaffected and a holder that kills its own scope can never turn a
 // successful close into a failure solely through its expected launcher exit
 // status. Call it only after close joined the capture drainer.
 func (b *platformRunner) launcherDiagnostics() error {
 	var parts []string
-	if text := strings.TrimSpace(b.launcherStderr); text != "" {
+	if raw := b.launcherStderr; raw != "" {
+		// Presence and truncation evidence survive independently of trimmed
+		// content: a whitespace-only capped prefix stays distinguishable from
+		// absent stderr, and the truncation marker never disappears behind a
+		// trimmed-empty prefix.
+		text := strings.TrimSpace(raw)
+		if text == "" {
+			text = fmt.Sprintf("%d whitespace-only stderr bytes", len(raw))
+		}
 		if b.launcherStderrTrunc {
 			text = fmt.Sprintf("%s [launcher stderr truncated at %d-byte cap]", text, b.diagBuf.capBytes)
 		}

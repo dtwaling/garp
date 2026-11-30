@@ -184,8 +184,11 @@ and the scope holder watchdog also reacts to parent death. Runs have finite
 termination grace (default 5s, execution/cleanup budget of wall time plus three
 grace periods). Scope setup keeps the same finiteness and stays diagnostic: an
 initialization failure retains a capped prefix of the launcher's (systemd-run)
-stderr (the profile stderr byte cap, with truncation marked) plus the
-launcher's actual exit error when it exited, joined into the `ErrUnavailable`
+stderr (the profile stderr byte cap, with truncation marked; a whitespace-only
+prefix is still reported as present, never silently dropped) plus the
+launcher's actual exit error when it exited -- including an exit that only
+becomes available during the bounded cleanup windows -- joined into the
+`ErrUnavailable`
 failure, so a refused user-bus connection is visible in the error, session
 error fields and QA CLI status-2 output instead of only the missing holder
 identity. The runner owns the launcher stderr pipe: every cleanup path, setup

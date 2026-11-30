@@ -515,6 +515,61 @@ func TestNewSetupDiagnostics(t *testing.T) {
 		}
 		assertDescendantGone(t, data)
 	})
+	t.Run("cleanup_timeout_exit_evidence", func(t *testing.T) {
+		// The launcher outlives the first holder wait but exits before the
+		// forced stderr close: its exit evidence must survive the bounded
+		// cleanup windows instead of being sampled only before them.
+		grace := 800 * time.Millisecond
+		marker := filepath.Join(t.TempDir(), "writer-pid")
+		launcher := newFakeLauncher(t, "exec 1>&-\necho 'late-exit sentinel' >&2\nsleep 30 &\necho $! > '"+marker+"'\nsleep 0.9\nexit 42\n")
+		start := time.Now()
+		_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: grace, SystemdRun: launcher})
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"holder did not report PID", "holder did not exit", "late-exit sentinel", "launcher exit", "exit status 42"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("setup error missing %q: %v", want, err)
+			}
+		}
+		if strings.Contains(err.Error(), "drainer did not join") {
+			t.Fatalf("joined cleanup lost finiteness: %v", err)
+		}
+		if elapsed >= 5*grace {
+			t.Fatalf("late-exit cleanup not finite: %s (%v)", elapsed, err)
+		}
+		data, rerr := os.ReadFile(marker)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		pid, perr := strconv.Atoi(strings.TrimSpace(string(data)))
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		if kerr := syscall.Kill(pid, syscall.SIGKILL); kerr != nil {
+			t.Fatal(kerr)
+		}
+		assertDescendantGone(t, data)
+	})
+	t.Run("whitespace_prefix_keeps_truncation", func(t *testing.T) {
+		p := DefaultProfile()
+		p.StderrBytes = 64
+		text := strings.Repeat(" ", 64) + "hidden-tail-sentinel"
+		launcher := newFakeLauncher(t, "printf '%s' '"+text+"' >&2\nexit 42\n")
+		_, err := New(Config{Profile: p, Concurrency: 1, Grace: grace, SystemdRun: launcher})
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"launcher stderr", "64 whitespace-only stderr bytes", "launcher stderr truncated at 64-byte cap", "launcher exit", "exit status 42"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("setup error missing %q: %v", want, err)
+			}
+		}
+		if strings.Contains(err.Error(), "hidden-tail-sentinel") {
+			t.Fatalf("retained launcher stderr exceeded cap: %v", err)
+		}
+	})
 	t.Run("missing_executable", func(t *testing.T) {
 		_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: grace, SystemdRun: filepath.Join(t.TempDir(), "absent")})
 		if !errors.Is(err, ErrUnavailable) {
