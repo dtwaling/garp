@@ -1,0 +1,393 @@
+//go:build linux
+
+package boundedrun
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestParseUnifiedCgroupPath(t *testing.T) {
+	for _, tt := range []struct{ data, want string }{
+		{"1:net_cls:/\n0::/user.slice/test.scope\n", "/user.slice/test.scope"},
+		{"0::/\n", "/"}, {"1:net_cls:/\n", ""}, {"0::relative\n", ""},
+	} {
+		got, err := parseUnifiedCgroupPath([]byte(tt.data))
+		if got != tt.want || (err != nil) != (tt.want == "") {
+			t.Fatalf("%q: %q %v", tt.data, got, err)
+		}
+	}
+}
+func TestScopeSeparation(t *testing.T) {
+	for _, tt := range []struct {
+		caller, scope string
+		want          bool
+	}{
+		{"/app/gateway", "/app/runner", true}, {"/app/gateway", "/app/gateway-other", true},
+		{"/app/gateway", "/app/gateway", false}, {"/app/gateway", "/app/gateway/child", false},
+		{"/app/gateway", "/app", false}, {"/", "/app", false},
+		{"/app/other", "/app/hermes-gateway.service/child", false},
+	} {
+		if got := separatedScope(tt.caller, tt.scope); got != tt.want {
+			t.Fatalf("%+v = %v", tt, got)
+		}
+	}
+}
+func assertDescendantGone(t *testing.T, output []byte) {
+	t.Helper()
+	pid, err := strconv.Atoi(strings.TrimSpace(string(output)))
+	if err != nil || pid <= 1 {
+		t.Fatalf("missing descendant PID: %q", output)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		_, err = os.Stat(fmt.Sprintf("/proc/%d", pid))
+		if os.IsNotExist(err) {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("descendant %d remains: %v", pid, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+func TestRunDescendantsReaped(t *testing.T) {
+	rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
+	res, err := rn.Run(context.Background(), helperSpec("background"))
+	if err != nil || res.Outcome != OutcomeExited || res.ExitCode != 0 || res.Elapsed >= 2*time.Second {
+		t.Fatalf("%+v %v", res, err)
+	}
+	assertDescendantGone(t, res.Stdout)
+	if _, err := os.Stat(res.LeafCgroup); !os.IsNotExist(err) {
+		t.Fatal("leaf remains")
+	}
+}
+func TestWaitGoneReportsLeak(t *testing.T) {
+	err := waitScopeGone(t.TempDir(), "leaked.scope", 20*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "systemctl --user stop leaked.scope") {
+		t.Fatal(err)
+	}
+}
+func requireOrSkipLinuxBackend(t *testing.T, cfg Config) *Runner {
+	t.Helper()
+	rn, err := New(cfg)
+	if err != nil {
+		if os.Getenv("GARP_REQUIRE_BOUNDEDRUN") == "1" {
+			t.Fatal(err)
+		}
+		t.Skipf("live backend unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := rn.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	data, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller, err := parseUnifiedCgroupPath(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !separatedScope(caller, strings.TrimPrefix(rn.backend.dir, "/sys/fs/cgroup")) {
+		t.Fatalf("scope overlaps caller %s", caller)
+	}
+	return rn
+}
+func helperSpec(mode string) Spec {
+	exe, _ := os.Executable()
+	return Spec{Binary: exe, Args: []string{"-test.run=^TestBoundedRunHelperProcess$"}, Env: append(os.Environ(), "BOUNDED_HELPER="+mode, "GOMAXPROCS=2", "GORACE=atexit_sleep_ms=0")}
+}
+func TestBoundedRunHelperProcess(t *testing.T) {
+	mode := os.Getenv("BOUNDED_HELPER")
+	if mode == "" {
+		return
+	}
+	switch mode {
+	case "memory":
+		cmd := exec.Command("/bin/sleep", "30")
+		if err := cmd.Start(); err != nil {
+			os.Exit(4)
+		}
+		fmt.Println(cmd.Process.Pid)
+		b := make([]byte, 32<<20)
+		for i := range b {
+			b[i] = byte(i)
+		}
+		time.Sleep(30 * time.Second)
+		runtime.KeepAlive(b)
+	case "tasks":
+		for i := 0; i < 32; i++ {
+			if exec.Command("/bin/sleep", "30").Start() != nil {
+				break
+			}
+		}
+		time.Sleep(30 * time.Second)
+	case "spin":
+		runtime.GOMAXPROCS(4)
+		for i := 0; i < 4; i++ {
+			go func() {
+				for {
+				}
+			}()
+		}
+		time.Sleep(30 * time.Second)
+	case "descendants", "background":
+		cmd := exec.Command("/bin/sleep", "30")
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if cmd.Start() != nil {
+			os.Exit(4)
+		}
+		fmt.Println(cmd.Process.Pid)
+		if mode == "background" {
+			os.Exit(0)
+		}
+		time.Sleep(30 * time.Second)
+	case "stdout_only", "stderr_only", "simultaneous":
+		var wg sync.WaitGroup
+		for i, f := range []*os.File{os.Stdout, os.Stderr} {
+			if mode == "stdout_only" && i == 1 || mode == "stderr_only" && i == 0 {
+				continue
+			}
+			wg.Add(1)
+			go func(f *os.File) { defer wg.Done(); f.Write([]byte(strings.Repeat("x", 256<<10))) }(f)
+		}
+		wg.Wait()
+	case "marker":
+		os.WriteFile(os.Getenv("BOUNDED_MARKER"), []byte("launched"), 0600)
+	case "sleep":
+		time.Sleep(30 * time.Second)
+	case "ok":
+		time.Sleep(50 * time.Millisecond)
+	default:
+		os.Exit(5)
+	}
+	os.Exit(0)
+}
+func TestRunLimits(t *testing.T) {
+	for _, tt := range []struct {
+		name, mode string
+		outcome    Outcome
+		change     func(*Profile)
+	}{
+		{"memory", "memory", OutcomeMemoryLimit, func(p *Profile) { p.MemoryBytes = 16 << 20 }},
+		{"tasks", "tasks", OutcomeTasksLimit, func(p *Profile) { p.MaxTasks = 6; p.WallTime = 400 * time.Millisecond }},
+		{"cpu_spin", "spin", OutcomeDeadlineExceeded, func(p *Profile) { p.CPUs = .2; p.WallTime = 400 * time.Millisecond }},
+		{"wall", "sleep", OutcomeDeadlineExceeded, func(p *Profile) { p.WallTime = 300 * time.Millisecond }},
+		{"descendants", "descendants", OutcomeDeadlineExceeded, func(p *Profile) { p.WallTime = 300 * time.Millisecond }},
+		{"stdout_only", "stdout_only", OutcomeOutputLimit, func(p *Profile) { p.StdoutBytes = 16 << 10; p.StderrBytes = 8 << 10 }},
+		{"stderr_only", "stderr_only", OutcomeOutputLimit, func(p *Profile) { p.StdoutBytes = 16 << 10; p.StderrBytes = 8 << 10 }},
+		{"simultaneous", "simultaneous", OutcomeOutputLimit, func(p *Profile) { p.StdoutBytes = 16 << 10; p.StderrBytes = 8 << 10 }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := DefaultProfile()
+			p.WallTime = 2 * time.Second
+			tt.change(&p)
+			rn := requireOrSkipLinuxBackend(t, Config{Profile: p, Concurrency: 1, Grace: 300 * time.Millisecond})
+			res, err := rn.Run(context.Background(), helperSpec(tt.mode))
+			var limit *LimitError
+			if !errors.As(err, &limit) || res.Outcome != tt.outcome {
+				t.Fatalf("result %+v err %v", res, err)
+			}
+			if _, err := os.Stat(res.LeafCgroup); !os.IsNotExist(err) {
+				t.Fatalf("leaf remains: %v", err)
+			}
+			if tt.mode == "memory" && (res.MemoryEvents.OOMKill+res.MemoryEvents.OOMGroupKill == 0 || res.MemoryPeakBytes == 0) {
+				t.Fatal("missing OOM evidence")
+			}
+			if tt.mode == "memory" || tt.mode == "descendants" {
+				assertDescendantGone(t, res.Stdout)
+			}
+			if (tt.mode == "sleep" || tt.mode == "descendants") && res.Elapsed >= 2*time.Second {
+				t.Fatal("wall bound exceeded")
+			}
+			if res.Outcome == OutcomeOutputLimit && res.Elapsed >= 5*time.Second {
+				t.Fatal("output termination bound exceeded")
+			}
+			t.Logf("scope=%s leaf=%s outcome=%s elapsed=%s memory_peak=%d oom=%+v pids_peak=%d pids_max=%d cpu=%+v", res.ScopeUnit, res.LeafCgroup, res.Outcome, res.Elapsed, res.MemoryPeakBytes, res.MemoryEvents, res.PidsPeak, res.PidsEventsMax, res.CPUStat)
+			if tt.mode == "tasks" && res.PidsEventsMax == 0 {
+				t.Fatal("missing task evidence")
+			}
+			if tt.mode == "spin" && (res.CPUStat.NrThrottled == 0 || res.CPUStat.ThrottledUsec == 0) {
+				t.Fatal("missing throttle evidence")
+			}
+			if len(res.Stdout) > int(p.StdoutBytes) || len(res.Stderr) > int(p.StderrBytes) {
+				t.Fatal("unbounded capture")
+			}
+			if tt.mode == "stdout_only" && !res.StdoutTruncated || tt.mode == "stderr_only" && !res.StderrTruncated || tt.mode == "simultaneous" && !(res.StdoutTruncated || res.StderrTruncated) {
+				t.Fatal("missing truncation")
+			}
+		})
+	}
+}
+func TestRunContextCancel(t *testing.T) {
+	rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	time.AfterFunc(150*time.Millisecond, cancel)
+	res, err := rn.Run(ctx, helperSpec("descendants"))
+	if !errors.Is(err, context.Canceled) || res.Outcome != OutcomeCanceled {
+		t.Fatalf("%+v %v", res, err)
+	}
+	assertDescendantGone(t, res.Stdout)
+	if _, err := os.Stat(res.LeafCgroup); !os.IsNotExist(err) {
+		t.Fatal("leaf remains")
+	}
+}
+func TestRunOrdinaryProgramTinyLimit(t *testing.T) {
+	for _, mem := range []bool{false, true} {
+		t.Run(map[bool]string{false: "output", true: "memory"}[mem], func(t *testing.T) {
+			p := DefaultProfile()
+			p.StdoutBytes = 512
+			spec := Spec{Binary: "/bin/echo", Args: []string{strings.Repeat("x", 2048)}}
+			want := OutcomeOutputLimit
+			if mem {
+				p.MemoryBytes = 256 << 10
+				want = OutcomeMemoryLimit
+				spec = helperSpec("ok")
+			}
+			rn := requireOrSkipLinuxBackend(t, Config{Profile: p, Concurrency: 1})
+			res, err := rn.Run(context.Background(), spec)
+			if res.Outcome != want || !errors.Is(err, ErrResourceLimit) {
+				t.Fatalf("%+v %v", res, err)
+			}
+		})
+	}
+}
+func TestNewUnavailable(t *testing.T) {
+	_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, SystemdRun: "/nonexistent/systemd-run"})
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatal(err)
+	}
+}
+func TestNewRefusesMissingKillPrimitive(t *testing.T) {
+	leaf := t.TempDir()
+	for _, name := range []string{"cgroup.procs", "cgroup.events"} {
+		if err := os.WriteFile(filepath.Join(leaf, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := checkCapabilities(leaf); err == nil || !strings.Contains(err.Error(), "cgroup.kill") {
+		t.Fatalf("missing kill capability accepted: %v", err)
+	}
+	if err := writeControl(leaf, "cgroup.kill", "1"); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(leaf, "cgroup.kill")); !os.IsNotExist(err) {
+		t.Fatal("missing kill file was created")
+	}
+	_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, CgroupRoot: t.TempDir(), Grace: 200 * time.Millisecond})
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatal(err)
+	}
+}
+func TestRunSetupFailureRefusesBeforeExec(t *testing.T) {
+	for _, mode := range []string{"closed", "poisoned", "invalid_leaf", "canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			evDir := t.TempDir()
+			ev, err := OpenEvidence(evDir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := ev.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1, Evidence: ev})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			switch mode {
+			case "closed":
+				if err := rn.Close(); err != nil {
+					t.Fatal(err)
+				}
+			case "poisoned":
+				rn.poisoned = true
+			case "invalid_leaf":
+				rn.cfg.Profile.CPUs = .00001
+			case "canceled":
+				cancel()
+			}
+			spec := helperSpec("marker")
+			marker := filepath.Join(t.TempDir(), "marker")
+			spec.Env = append(spec.Env, "BOUNDED_MARKER="+marker)
+			res, err := rn.Run(ctx, spec)
+			if res.Launched || err == nil {
+				t.Fatalf("%+v %v", res, err)
+			}
+			if (mode == "closed" || mode == "poisoned") && !errors.Is(err, ErrUnavailable) {
+				t.Fatal(err)
+			}
+			if mode == "canceled" && res.Outcome != OutcomeCanceled {
+				t.Fatal(res.Outcome)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatal("marker exists")
+			}
+			data, err := os.ReadFile(filepath.Join(evDir, "evidence.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Count(string(data), "\n") != 1 || !strings.Contains(string(data), `"launched":false`) || !strings.Contains(string(data), res.BinarySHA256) {
+				t.Fatalf("missing refusal evidence: %s", data)
+			}
+		})
+	}
+}
+func TestRunTerminationFailureIsFinite(t *testing.T) {
+	p := DefaultProfile()
+	p.WallTime = 100 * time.Millisecond
+	rn := requireOrSkipLinuxBackend(t, Config{Profile: p, Concurrency: 1, Grace: 150 * time.Millisecond, KillLeafHook: func(string) error { return errors.New("injected kill failure") }})
+	start := time.Now()
+	res, err := rn.Run(context.Background(), helperSpec("sleep"))
+	if err == nil || res.Outcome != OutcomeTerminationFailed || time.Since(start) >= 1500*time.Millisecond {
+		t.Fatalf("%+v %v", res, err)
+	}
+	res, err = rn.Run(context.Background(), helperSpec("marker"))
+	if res.Launched || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("%+v %v", res, err)
+	}
+}
+func TestRunConcurrency(t *testing.T) {
+	rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 3})
+	for name, want := range map[string]string{"memory.max": strconv.FormatInt(3*DefaultProfile().MemoryBytes+(32<<20), 10), "memory.swap.max": "0", "pids.max": strconv.Itoa(3*DefaultProfile().MaxTasks + 16)} {
+		data, err := os.ReadFile(filepath.Join(rn.backend.dir, name))
+		if err != nil || strings.TrimSpace(string(data)) != want {
+			t.Fatalf("aggregate %s=%q, want %s: %v", name, data, want, err)
+		}
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := rn.Run(context.Background(), helperSpec("ok"))
+			if err != nil || res.Outcome != OutcomeExited || res.ExitCode != 0 {
+				t.Errorf("%+v %v", res, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if rn.Summary().Runs != 6 || rn.Summary().PeakMemoryBytes == 0 || rn.Summary().PeakTasks == 0 {
+		t.Fatal(rn.Summary())
+	}
+	if err := rn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(rn.backend.dir); !os.IsNotExist(err) {
+		t.Fatalf("scope survives Close: %v", err)
+	}
+}

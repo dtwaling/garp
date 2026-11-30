@@ -6,10 +6,34 @@ import (
 	"flag"
 	"io"
 	"math"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestConfig(t *testing.T) {
+	for _, cfg := range []Config{
+		{Profile: DefaultProfile(), Concurrency: 0},
+		{Profile: DefaultProfile(), Concurrency: -1},
+		{Profile: DefaultProfile(), Concurrency: 65},
+		{Profile: DefaultProfile(), Concurrency: 1, Grace: -1},
+		{Profile: Profile{MemoryBytes: math.MaxInt64, MaxTasks: 1, CPUs: 1, WallTime: 1, StdoutBytes: 1, StderrBytes: 1}, Concurrency: 2},
+	} {
+		if _, err := New(cfg); !errors.Is(err, ErrInvalidProfile) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestNewUnsupportedPlatform(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("Linux uses live backend tests")
+	}
+	if _, err := New(Config{Profile: DefaultProfile(), Concurrency: 1}); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), runtime.GOOS) {
+		t.Fatal(err)
+	}
+}
 
 func TestProfile(t *testing.T) {
 	want := Profile{MemoryBytes: 512 << 20, MaxTasks: 32, CPUs: 1, WallTime: 30 * time.Second, StdoutBytes: 8 << 20, StderrBytes: 1 << 20}

@@ -1,0 +1,479 @@
+//go:build linux
+
+package boundedrun
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+var scopeSequence atomic.Uint64
+
+type platformRunner struct {
+	unit, dir string
+	stdin     *os.File
+	exited    <-chan error
+}
+
+func (b *platformRunner) unitName() string { return b.unit }
+func parseUnifiedCgroupPath(data []byte) (string, error) {
+	var found string
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "0::") {
+			continue
+		}
+		path := strings.TrimPrefix(line, "0::")
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path || found != "" {
+			return "", fmt.Errorf("invalid unified cgroup path %q", path)
+		}
+		found = path
+	}
+	if found == "" {
+		return "", errors.New("missing unified 0:: cgroup entry")
+	}
+	return found, nil
+}
+func separatedScope(caller, scope string) bool {
+	contains := func(parent, child string) bool {
+		return parent == "/" || parent == child || strings.HasPrefix(child, parent+"/")
+	}
+	return !contains(caller, scope) && !contains(scope, caller) && !strings.Contains(scope+"/", "/hermes-gateway.service/")
+}
+
+// The holder uses only shell builtins, retains stdin until EOF, and kills its
+// own scope on parent death. Its actual kernel path, never CgroupRoot, drives
+// cleanup even when a diagnostic root intentionally prevents initialization.
+const watchdog = `root=
+while IFS=: read -r hierarchy controllers path; do
+ if [ "$hierarchy" = 0 ]; then root=/sys/fs/cgroup$path; fi
+done < /proc/self/cgroup
+[ -n "$root" ] || exit 1
+printf '%s\n' "$$" "$root"
+while IFS= read -r ignored; do :; done
+printf 1 > "$root/cgroup.kill"
+`
+
+func newPlatform(cfg Config) (b *platformRunner, err error) {
+	data, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	caller, err := parseUnifiedCgroupPath(data)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	b = &platformRunner{unit: fmt.Sprintf("garp-boundedrun-%d-%d.scope", os.Getpid(), scopeSequence.Add(1))}
+	input, w, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	b.stdin = w
+	output, ow, err := os.Pipe()
+	if err != nil {
+		input.Close()
+		w.Close()
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	args := []string{"--user", "--scope", "--quiet", "--collect", "--unit=" + b.unit, "-p", "Delegate=yes", "-p", "OOMPolicy=continue", "-p", "MemoryAccounting=yes", "-p", "TasksAccounting=yes", "-p", "CPUAccounting=yes", "-p", fmt.Sprintf("MemoryMax=%d", int64(cfg.Concurrency)*cfg.Profile.MemoryBytes+(32<<20)), "-p", "MemorySwapMax=0", "-p", fmt.Sprintf("TasksMax=%d", cfg.Concurrency*cfg.Profile.MaxTasks+16), "--", "/bin/sh", "-c", watchdog}
+	cmd := exec.Command(cfg.SystemdRun, args...)
+	cmd.Stdin = input
+	cmd.Stdout = ow
+	cmd.Stderr = io.Discard
+	if err = cmd.Start(); err != nil {
+		input.Close()
+		w.Close()
+		output.Close()
+		ow.Close()
+		return nil, fmt.Errorf("%w: start delegated scope: %v", ErrUnavailable, err)
+	}
+	input.Close()
+	ow.Close()
+	exited := make(chan error, 1)
+	b.exited = exited
+	go func() { exited <- cmd.Wait(); close(exited) }()
+	defer output.Close()
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("%w: %v", ErrUnavailable, errors.Join(err, b.close(cfg.Grace)))
+			b = nil
+		}
+	}()
+	type identity struct {
+		pid  int
+		path string
+		err  error
+	}
+	ready := make(chan identity, 1)
+	go func() {
+		s := bufio.NewScanner(output)
+		id := identity{}
+		if !s.Scan() {
+			id.err = errors.New("holder did not report PID")
+		} else {
+			id.pid, id.err = strconv.Atoi(s.Text())
+		}
+		if s.Scan() {
+			id.path = s.Text()
+		} else {
+			id.err = errors.Join(id.err, errors.New("holder did not report cgroup"))
+		}
+		ready <- id
+	}()
+	select {
+	case id := <-ready:
+		if id.err != nil {
+			return b, id.err
+		}
+		scope := strings.TrimPrefix(id.path, "/sys/fs/cgroup")
+		if !strings.HasPrefix(id.path, "/sys/fs/cgroup/") || !separatedScope(caller, scope) {
+			return b, fmt.Errorf("refusing scope kill-domain overlap: caller=%s scope=%s", caller, scope)
+		}
+		// Use the actual path for cleanup checks, even if the test root is invalid.
+		b.dir = id.path
+		root := filepath.Join(cfg.CgroupRoot, scope)
+		if err = os.Mkdir(filepath.Join(root, "holder"), 0755); err != nil {
+			return b, err
+		}
+		if err = writeControl(root, "holder/cgroup.procs", strconv.Itoa(id.pid)); err != nil {
+			return b, err
+		}
+		if err = writeControl(root, "cgroup.subtree_control", "+cpu +memory +pids"); err != nil {
+			return b, err
+		}
+		if err = b.probe(cfg, root); err != nil {
+			return b, err
+		}
+	case <-time.After(cfg.Grace):
+		return b, errors.New("timed out discovering delegated holder")
+	}
+	return b, nil
+}
+
+// writeControl never creates a missing control file. Missing capabilities must
+// be refusals, not ordinary files that look like successful kernel enforcement.
+func writeControl(dir, name, value string) error {
+	f, err := os.OpenFile(filepath.Join(dir, name), os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(value)
+	return errors.Join(err, f.Close())
+}
+func configureLeaf(dir string, p Profile) error {
+	for _, pair := range [][2]string{{"memory.swap.max", "0"}, {"memory.oom.group", "1"}, {"memory.max", strconv.FormatInt(p.MemoryBytes, 10)}, {"pids.max", strconv.Itoa(p.MaxTasks)}, {"cpu.max", fmt.Sprintf("%d 100000", int64(p.CPUs*100000))}} {
+		if err := writeControl(dir, pair[0], pair[1]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func startInLeaf(cmd *exec.Cmd, leaf string) error {
+	fd, err := syscall.Open(leaf, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(fd)
+	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: fd, Setpgid: true}
+	return cmd.Start()
+}
+func checkCapabilities(leaf string) error {
+	for _, name := range []string{"cgroup.procs", "cgroup.events", "cgroup.kill", "memory.max", "memory.swap.max", "memory.oom.group", "memory.peak", "memory.events", "pids.max", "pids.peak", "pids.events", "cpu.max", "cpu.stat"} {
+		if _, err := os.Stat(filepath.Join(leaf, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (b *platformRunner) probe(cfg Config, root string) error {
+	leaf := filepath.Join(root, "probe-init")
+	if err := os.Mkdir(leaf, 0755); err != nil {
+		return err
+	}
+	defer os.Remove(leaf)
+	if err := checkCapabilities(leaf); err != nil {
+		return err
+	}
+	// Probe capacity is independent of the target's intentionally tiny limits.
+	p := DefaultProfile()
+	p.MemoryBytes = 16 << 20
+	p.MaxTasks = 6
+	if err := configureLeaf(leaf, p); err != nil {
+		return err
+	}
+	cmd := exec.Command("/bin/sleep", "30")
+	if err := startInLeaf(cmd, leaf); err != nil {
+		return fmt.Errorf("CLONE_INTO_CGROUP self-test: %w", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	if err := writeControl(leaf, "cgroup.kill", "1"); err != nil {
+		return err
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			return errors.New("kill self-test unexpectedly exited normally")
+		}
+	case <-time.After(cfg.Grace):
+		return errors.New("kill self-test did not exit")
+	}
+	if err := waitEmpty(leaf, cfg.Grace); err != nil {
+		return err
+	}
+	return os.Remove(leaf)
+}
+func waitScopeGone(dir, unit string, grace time.Duration) error {
+	deadline := time.Now().Add(grace)
+	for {
+		_, err := os.Stat(dir)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("scope %s persists at %s; run systemctl --user stop %s", unit, dir, unit)
+		}
+		time.Sleep(min(5*time.Millisecond, time.Until(deadline)))
+	}
+}
+func (b *platformRunner) close(grace time.Duration) error {
+	start := time.Now()
+	err := b.stdin.Close()
+	select {
+	case <-b.exited:
+	case <-time.After(grace):
+		err = errors.Join(err, fmt.Errorf("holder did not exit; run systemctl --user stop %s", b.unit))
+	}
+	if b.dir != "" {
+		err = errors.Join(err, waitScopeGone(b.dir, b.unit, max(time.Duration(0), grace-time.Since(start))))
+	}
+	return err
+}
+func readCounters(dir, name string) (map[string]uint64, error) {
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		return nil, err
+	}
+	m := make(map[string]uint64)
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			return nil, fmt.Errorf("malformed %s: %q", name, line)
+		}
+		n, e := strconv.ParseUint(fields[1], 10, 64)
+		if e != nil {
+			return nil, e
+		}
+		m[fields[0]] = n
+	}
+	return m, nil
+}
+func readPeak(dir, name string) (uint64, error) {
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+}
+func (b *platformRunner) peaks() (uint64, uint64) {
+	mem, _ := readPeak(b.dir, "memory.peak")
+	tasks, _ := readPeak(b.dir, "pids.peak")
+	return mem, tasks
+}
+func waitEmpty(dir string, grace time.Duration) error {
+	deadline := time.Now().Add(grace)
+	for {
+		m, err := readCounters(dir, "cgroup.events")
+		if err != nil {
+			return err
+		}
+		v, ok := m["populated"]
+		if !ok {
+			return errors.New("missing populated counter")
+		}
+		if v == 0 {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("cgroup remains populated: %s", dir)
+		}
+		time.Sleep(min(5*time.Millisecond, time.Until(deadline)))
+	}
+}
+func readMeasurements(dir string, res *Result) error {
+	var err, one error
+	res.MemoryPeakBytes, one = readPeak(dir, "memory.peak")
+	err = errors.Join(err, one)
+	res.PidsPeak, one = readPeak(dir, "pids.peak")
+	err = errors.Join(err, one)
+	m, one := readCounters(dir, "memory.events")
+	err = errors.Join(err, one)
+	res.MemoryEvents = MemoryEvents{Low: m["low"], High: m["high"], Max: m["max"], OOM: m["oom"], OOMKill: m["oom_kill"], OOMGroupKill: m["oom_group_kill"]}
+	m, one = readCounters(dir, "pids.events")
+	err = errors.Join(err, one)
+	res.PidsEventsMax = m["max"]
+	m, one = readCounters(dir, "cpu.stat")
+	err = errors.Join(err, one)
+	res.CPUStat = CPUStat{UsageUsec: m["usage_usec"], UserUsec: m["user_usec"], SystemUsec: m["system_usec"], NrPeriods: m["nr_periods"], NrThrottled: m["nr_throttled"], ThrottledUsec: m["throttled_usec"]}
+	return err
+}
+func (b *platformRunner) run(ctx context.Context, r *Runner, spec Spec, seq uint64, res *Result) (err error) {
+	leaf := filepath.Join(b.dir, fmt.Sprintf("run-%d", seq))
+	res.LeafCgroup = leaf
+	if err = os.Mkdir(leaf, 0755); err != nil {
+		return err
+	}
+	if err = configureLeaf(leaf, r.cfg.Profile); err != nil {
+		return errors.Join(err, os.Remove(leaf))
+	}
+	out, ow, err := os.Pipe()
+	if err != nil {
+		return errors.Join(err, os.Remove(leaf))
+	}
+	stderr, ew, err := os.Pipe()
+	if err != nil {
+		out.Close()
+		ow.Close()
+		return errors.Join(err, os.Remove(leaf))
+	}
+	defer out.Close()
+	defer stderr.Close()
+	cmd := exec.Command(spec.Binary, spec.Args...)
+	cmd.Dir = spec.Dir
+	cmd.Env = spec.Env
+	cmd.Stdout = ow
+	cmd.Stderr = ew
+	// Serialize the final launch decision with Close and poison transitions.
+	r.mu.Lock()
+	if r.closed || r.poisoned {
+		err = fmt.Errorf("%w: runner closed or poisoned", ErrUnavailable)
+	} else if ctx.Err() != nil {
+		err = ctx.Err()
+	} else {
+		err = startInLeaf(cmd, leaf)
+	}
+	r.mu.Unlock()
+	ow.Close()
+	ew.Close()
+	if err != nil {
+		return errors.Join(err, os.Remove(leaf))
+	}
+	res.Launched = true
+	overflow := make(chan struct{}, 1)
+	notify := func() {
+		select {
+		case overflow <- struct{}{}:
+		default:
+		}
+	}
+	stdoutBuf := &limitedBuffer{capBytes: r.cfg.Profile.StdoutBytes, onExceed: notify}
+	stderrBuf := &limitedBuffer{capBytes: r.cfg.Profile.StderrBytes, onExceed: notify}
+	drained := make(chan error, 2)
+	go func() { _, e := io.Copy(stdoutBuf, out); drained <- e }()
+	go func() { _, e := io.Copy(stderrBuf, stderr); drained <- e }()
+	waited := make(chan *os.ProcessState, 1)
+	go func() { _ = cmd.Wait(); waited <- cmd.ProcessState }()
+	timer := time.NewTimer(r.cfg.Profile.WallTime)
+	defer timer.Stop()
+	var state *os.ProcessState
+	var deadline, canceled bool
+	kill := func() error {
+		if r.cfg.KillLeafHook != nil {
+			return r.cfg.KillLeafHook(leaf)
+		}
+		return writeControl(leaf, "cgroup.kill", "1")
+	}
+	select {
+	case state = <-waited:
+	case <-overflow:
+		err = kill()
+	case <-timer.C:
+		deadline = true
+		err = kill()
+	case <-ctx.Done():
+		canceled = true
+		err = kill()
+	case <-r.done:
+		canceled = true
+		err = kill()
+	}
+	if state == nil {
+		select {
+		case state = <-waited:
+		case <-time.After(r.cfg.Grace):
+			err = errors.Join(err, errors.New("child wait exceeded grace"))
+		}
+	}
+	// Always sweep, including normal parent exits with background descendants.
+	err = errors.Join(err, kill())
+	drainTimer := time.NewTimer(r.cfg.Grace)
+	drains := 0
+	for drains < 2 {
+		select {
+		case e := <-drained:
+			err = errors.Join(err, e)
+			drains++
+		case <-drainTimer.C:
+			err = errors.Join(err, errors.New("pipe drain exceeded grace"))
+			out.Close()
+			stderr.Close()
+			goto drainEnd
+		}
+	}
+drainEnd:
+	drainTimer.Stop()
+	// Only inspect buffers whose writers have joined. Closing local pipes makes
+	// outstanding copies return; no fields are read concurrently on timeout.
+	if drains == 2 {
+		res.Stdout = stdoutBuf.Bytes()
+		res.Stderr = stderrBuf.Bytes()
+		res.StdoutTruncated = stdoutBuf.truncated
+		res.StderrTruncated = stderrBuf.truncated
+	}
+	err = errors.Join(err, waitEmpty(leaf, r.cfg.Grace), readMeasurements(leaf, res), os.Remove(leaf))
+	if state != nil {
+		res.ExitCode = state.ExitCode()
+		if status, ok := state.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			res.Signal = status.Signal().String()
+		}
+	}
+	switch {
+	case err != nil:
+		res.Outcome = OutcomeTerminationFailed
+		r.mu.Lock()
+		r.poisoned = true
+		r.mu.Unlock()
+	case res.MemoryEvents.OOMKill > 0 || res.MemoryEvents.OOMGroupKill > 0 || (res.MemoryEvents.OOM > 0 && res.Signal == syscall.SIGKILL.String()):
+		res.Outcome = OutcomeMemoryLimit
+	case res.PidsEventsMax > 0:
+		res.Outcome = OutcomeTasksLimit
+	case res.StdoutTruncated || res.StderrTruncated:
+		res.Outcome = OutcomeOutputLimit
+	case deadline:
+		res.Outcome = OutcomeDeadlineExceeded
+	case canceled:
+		res.Outcome = OutcomeCanceled
+		err = ctx.Err()
+		if err == nil {
+			err = fmt.Errorf("%w: runner closed", ErrUnavailable)
+		}
+	case res.Signal != "":
+		res.Outcome = OutcomeSignaled
+	default:
+		res.Outcome = OutcomeExited
+	}
+	return err
+}

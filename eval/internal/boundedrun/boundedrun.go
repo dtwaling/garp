@@ -1,0 +1,159 @@
+package boundedrun
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"sync"
+	"time"
+)
+
+// Config specifies finite containment. Concurrency must explicitly be 1..64;
+// CLI callers default it to 1. Zero Grace selects five seconds. The last three
+// fields are diagnostic/test seams, not alternatives to kernel containment.
+// KillLeafHook, when supplied, must return promptly without blocking.
+type Config struct {
+	Profile      Profile
+	Concurrency  int
+	Grace        time.Duration
+	Evidence     *Evidence
+	SystemdRun   string
+	CgroupRoot   string
+	KillLeafHook func(leafDir string) error
+}
+type Summary struct {
+	Backend         string
+	ScopeUnit       string
+	Profile         Profile
+	Concurrency     int
+	Runs            int
+	PeakMemoryBytes uint64
+	PeakTasks       uint64
+}
+
+// Runner owns one scope. Close must be checked and cancels active executions;
+// callers should join Run calls before closing their Evidence. No limit failure
+// is retried. A cleanup failure poisons every subsequent launch.
+type Runner struct {
+	cfg              Config
+	backend          *platformRunner
+	slots            chan struct{}
+	done             chan struct{}
+	mu               sync.Mutex
+	closed, poisoned bool
+	sequence         uint64
+	summary          Summary
+	closeOnce        sync.Once
+	closeErr         error
+}
+
+func New(cfg Config) (*Runner, error) {
+	if err := cfg.Profile.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.Concurrency < 1 || cfg.Concurrency > 64 {
+		return nil, fmt.Errorf("%w: concurrency must be 1..64", ErrInvalidProfile)
+	}
+	if cfg.Grace == 0 {
+		cfg.Grace = 5 * time.Second
+	}
+	if cfg.Grace < 0 || cfg.Grace > (time.Duration(math.MaxInt64)-cfg.Profile.WallTime)/3 {
+		return nil, fmt.Errorf("%w: grace and wall duration overflow", ErrInvalidProfile)
+	}
+	if cfg.Profile.MemoryBytes > (math.MaxInt64-(32<<20))/int64(cfg.Concurrency) || cfg.Profile.MaxTasks > (math.MaxInt-16)/cfg.Concurrency {
+		return nil, fmt.Errorf("%w: aggregate limits overflow", ErrInvalidProfile)
+	}
+	if cfg.SystemdRun == "" {
+		cfg.SystemdRun = "systemd-run"
+	}
+	if cfg.CgroupRoot == "" {
+		cfg.CgroupRoot = "/sys/fs/cgroup"
+	}
+	r := &Runner{cfg: cfg, slots: make(chan struct{}, cfg.Concurrency), done: make(chan struct{})}
+	b, err := newPlatform(cfg)
+	if err != nil {
+		return nil, err
+	}
+	r.backend = b
+	r.summary = Summary{Backend: "linux-cgroup-v2", ScopeUnit: b.unitName(), Profile: cfg.Profile, Concurrency: cfg.Concurrency}
+	return r, nil
+}
+func (r *Runner) Summary() Summary { r.mu.Lock(); defer r.mu.Unlock(); return r.summary }
+func (r *Runner) Close() error {
+	r.closeOnce.Do(func() {
+		r.mu.Lock()
+		r.closed = true
+		close(r.done)
+		r.mu.Unlock()
+		r.closeErr = r.backend.close(r.cfg.Grace)
+	})
+	return r.closeErr
+}
+func (r *Runner) Run(ctx context.Context, spec Spec) (res Result, err error) {
+	start := time.Now()
+	res = Result{ExitCode: -1, Outcome: OutcomeSetupFailed, Backend: "linux-cgroup-v2", ScopeUnit: r.backend.unitName()}
+	defer func() {
+		res.Elapsed = time.Since(start)
+		if !res.Launched && ctx.Err() != nil {
+			res.Outcome = OutcomeCanceled
+			err = errors.Join(ctx.Err(), err)
+		}
+		if res.Outcome.IsResourceLimit() {
+			err = &LimitError{Label: spec.Label, Binary: spec.Binary, Outcome: res.Outcome, Result: res}
+		}
+		mem, tasks := r.backend.peaks()
+		r.mu.Lock()
+		r.summary.Runs++
+		r.summary.PeakMemoryBytes = max(r.summary.PeakMemoryBytes, mem)
+		r.summary.PeakTasks = max(r.summary.PeakTasks, tasks)
+		if res.Outcome == OutcomeTerminationFailed {
+			r.poisoned = true
+		}
+		r.mu.Unlock()
+		if r.cfg.Evidence != nil {
+			rec := Record{Label: spec.Label, Source: spec.Source, Binary: spec.Binary, Args: spec.Args, Dir: spec.Dir, Expected: spec.Expect, Profile: r.cfg.Profile, Result: res}
+			if err != nil {
+				rec.Error = err.Error()
+			}
+			err = errors.Join(err, r.cfg.Evidence.Write(rec, res.Stdout, res.Stderr))
+		}
+	}()
+	res.BinarySHA256, _, err = FileSHA256(spec.Binary)
+	if err != nil {
+		return
+	}
+	for _, path := range spec.Inputs {
+		hash, n, e := FileSHA256(path)
+		if e != nil {
+			err = e
+			return
+		}
+		res.InputDigests = append(res.InputDigests, InputDigest{Path: path, SHA256: hash, Bytes: n})
+	}
+	if ctx.Err() != nil {
+		err = ctx.Err()
+		return
+	}
+	select {
+	case r.slots <- struct{}{}:
+		defer func() { <-r.slots }()
+	case <-ctx.Done():
+		err = ctx.Err()
+		return
+	case <-r.done:
+		err = fmt.Errorf("%w: runner closed", ErrUnavailable)
+		return
+	}
+	r.mu.Lock()
+	if r.closed || r.poisoned {
+		r.mu.Unlock()
+		err = fmt.Errorf("%w: runner closed or poisoned", ErrUnavailable)
+		return
+	}
+	r.sequence++
+	seq := r.sequence
+	r.mu.Unlock()
+	err = r.backend.run(ctx, r, spec, seq, &res)
+	return
+}
