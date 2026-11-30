@@ -58,6 +58,12 @@ test:
 	go test ./...
 	@echo "Tests completed"
 
+# Build the resource-contained QA entry point (gitignored).
+boundedrun:
+	@mkdir -p bin
+	@$(RESTORE_BINS)
+	cd eval && GOPROXY=off go build -o ../bin/boundedrun ./cmd/boundedrun
+
 # Test the nested eval harness without fetching a corpus
 eval-test:
 	cd eval && go test ./...
@@ -153,6 +159,7 @@ help:
 	@echo "  release  - dist + refresh tracked bin/garp and bin/garp.exe"
 	@echo "  clean    - Remove build artifacts"
 	@echo "  test     - Run tests"
+	@echo "  boundedrun - Build bin/boundedrun for resource-contained QA"
 	@echo "  eval-test - Unit tests of the eval harness (no corpus)"
 	@echo "  eval-fetch - Fetch pinned eval corpora and build the previous release"
 	@echo "  eval     - Run offline retrieval evaluation and regression gate"
@@ -168,4 +175,4 @@ help:
 	@echo "  uninstall- Remove from ~/.local/bin"
 	@echo "  help     - Show this help"
 
-.PHONY: all build clean dist release test eval-test eval-fetch eval eval-or eval-baseline fmt tidy deps dev run install install-pdfcpu uninstall help
+.PHONY: all build clean dist release test boundedrun eval-test eval-fetch eval eval-or eval-baseline fmt tidy deps dev run install install-pdfcpu uninstall help
