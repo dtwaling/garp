@@ -111,10 +111,15 @@ func run(argv []string, stdout, stderr io.Writer) (status int) {
 		return fail(err)
 	}
 	var rn *boundedrun.Runner
+	// Manifest identities are recorded per corpus only after verifyCorpus
+	// succeeds, reusing the already-loaded hash: an aborted or refused session
+	// retains exactly the identities verified so far and never claims a
+	// loaded-but-unverified corpus.
+	verifiedManifests := make(map[string]string)
 	// Finalize every post-open return, including backend refusal. Persistence or
 	// cleanup failure invalidates success, but never hides a resource-limit abort.
 	defer func() {
-		session := boundedrun.SessionSummary{Profile: profile, Concurrency: 1}
+		session := boundedrun.SessionSummary{Profile: profile, Concurrency: 1, ManifestSHA256: verifiedManifests}
 		cleanupFailure := func(err error) {
 			if err == nil {
 				return
@@ -209,6 +214,7 @@ func run(argv []string, stdout, stderr io.Writer) (status int) {
 		if err := verifyCorpus(*cache, inputs[name].manifest); err != nil {
 			return fail(err)
 		}
+		verifiedManifests[name] = result.Harness.ManifestSHA256[name]
 	}
 	for _, name := range names {
 		in := inputs[name]

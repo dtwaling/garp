@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -118,7 +119,7 @@ func TestEvidence(t *testing.T) {
 					t.Fatalf("unexpected output %s: %v", stream, err)
 				}
 			}
-			session := SessionSummary{Profile: DefaultProfile(), ExitCode: 3, Error: "resource limit"}
+			session := SessionSummary{Profile: DefaultProfile(), ExitCode: 3, Error: "resource limit", ManifestSHA256: map[string]string{"docs": "digest", "code": "other"}}
 			if err := ev.WriteSession(session); err != nil {
 				t.Fatal(err)
 			}
@@ -129,11 +130,14 @@ func TestEvidence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if !strings.Contains(string(data), `"manifest_sha256"`) {
+				t.Fatalf("session identities missing: %s", data)
+			}
 			var summary SessionSummary
 			if err := json.Unmarshal(data, &summary); err != nil {
 				t.Fatal(err)
 			}
-			if summary != session {
+			if !reflect.DeepEqual(summary, session) {
 				t.Fatalf("session = %+v", summary)
 			}
 			if err := ev.Close(); err != nil {

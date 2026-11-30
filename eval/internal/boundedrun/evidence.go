@@ -38,16 +38,20 @@ type Record struct {
 // resolved profile, final harness exit code (not a child's exit), checked cleanup
 // error, and aggregate runner measurements when available. Empty backend/scope
 // and zero runs are valid for setup refusal. No duplicate per-run schema is used.
+// ManifestSHA256 is optional: when present it holds the manifest identities of
+// corpora whose verification completed successfully. It is omitted by callers
+// without manifests and never asserts a loaded-but-unverified corpus.
 type SessionSummary struct {
-	Profile         Profile `json:"profile"`
-	Concurrency     int     `json:"concurrency"`
-	Backend         string  `json:"backend"`
-	ScopeUnit       string  `json:"scope_unit"`
-	Runs            int     `json:"runs"`
-	PeakMemoryBytes uint64  `json:"peak_memory_bytes"`
-	PeakTasks       uint64  `json:"peak_tasks"`
-	ExitCode        int     `json:"exit_code"`
-	Error           string  `json:"error,omitempty"`
+	Profile         Profile           `json:"profile"`
+	Concurrency     int               `json:"concurrency"`
+	Backend         string            `json:"backend"`
+	ScopeUnit       string            `json:"scope_unit"`
+	Runs            int               `json:"runs"`
+	PeakMemoryBytes uint64            `json:"peak_memory_bytes"`
+	PeakTasks       uint64            `json:"peak_tasks"`
+	ManifestSHA256  map[string]string `json:"manifest_sha256,omitempty"`
+	ExitCode        int               `json:"exit_code"`
+	Error           string            `json:"error,omitempty"`
 }
 
 // FileSHA256 hashes regular, unchanged local files (including symlink targets).

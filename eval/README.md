@@ -170,7 +170,11 @@ profile, elapsed nanoseconds, memory peak/events, task peak/events, CPU stats,
 backend/scope/leaf identifiers, truncation flags and retained stream filenames.
 Sequence correlates stream files in completion/write order, not concurrent
 batch input order. Session fields include profile, concurrency, runs, peaks,
-backend/scope, final harness exit and errors. Eval defaults to gitignored
+backend/scope, final harness exit and errors. Eval sessions additionally record
+`manifest_sha256`: the manifest identities of corpora whose verification
+completed, so aborted runs retain the identities verified so far while never
+claiming a loaded-but-unverified corpus; setup refusal and the QA CLI omit it.
+Eval defaults to gitignored
 `<out>.evidence/<UTC>-<pid>/`; pool and QA defaults use temporary directories.
 Copy receipts and raw evidence out of expiring scratch to durable storage before
 handoff. Choose private storage for sensitive argv, paths and output.

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -349,7 +350,7 @@ func TestScore(t *testing.T) {
 	}
 }
 
-func checkSession(t *testing.T, dir string, code int) {
+func checkSession(t *testing.T, dir string, code int) boundedrun.SessionSummary {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(dir, "session.json"))
 	if err != nil {
@@ -359,6 +360,19 @@ func checkSession(t *testing.T, dir string, code int) {
 	if err := json.Unmarshal(data, &session); err != nil || session.ExitCode != code {
 		t.Fatalf("session: %s %v", data, err)
 	}
+	if len(session.ManifestSHA256) == 0 && bytes.Contains(data, []byte("manifest_sha256")) {
+		t.Fatalf("empty manifest identities must be omitted: %s", data)
+	}
+	return session
+}
+
+func manifestDigest(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 
 func TestRunFailsClosedWhenBackendUnavailable(t *testing.T) {
@@ -382,7 +396,9 @@ func TestRunFailsClosedWhenBackendUnavailable(t *testing.T) {
 	if got := run([]string{"-cache", "missing", "-candidate", "missing", "-previous", "missing", "-previous-ref", "test", "-evidence", ev}, &out, &stderr); got != 2 || out.Len() != 0 || !strings.Contains(stderr.String(), "unavailable") {
 		t.Fatalf("refusal: %d %s %s", got, &out, &stderr)
 	}
-	checkSession(t, ev, 2)
+	if s := checkSession(t, ev, 2); len(s.ManifestSHA256) != 0 {
+		t.Fatalf("backend refusal claimed verified corpora: %v", s.ManifestSHA256)
+	}
 }
 
 func TestRun(t *testing.T) {
@@ -451,6 +467,14 @@ func TestRun(t *testing.T) {
 		}
 		return out.String()
 	}
+	manifestIDs := func() map[string]string {
+		t.Helper()
+		ids := make(map[string]string)
+		for _, c := range []string{"docs", "code"} {
+			ids[c] = manifestDigest(t, filepath.Join(dir, "manifests", c+".json"))
+		}
+		return ids
+	}
 	first := invoke(args, 0, "")
 	if !strings.Contains(first, "### bounded execution") {
 		t.Fatal("missing bounded execution metadata")
@@ -489,6 +513,13 @@ func TestRun(t *testing.T) {
 			t.Fatalf("metrics: %+v", q)
 		}
 	}
+	t.Run("session identities", func(t *testing.T) {
+		ev := t.TempDir()
+		invoke(append(slices.Clone(args), "-evidence", ev), 0, "")
+		if s := checkSession(t, ev, 0); !maps.Equal(s.ManifestSHA256, manifestIDs()) {
+			t.Fatalf("normal-run identities = %v", s.ManifestSHA256)
+		}
+	})
 	t.Run("resource abort", func(t *testing.T) {
 		ev := t.TempDir()
 		out := filepath.Join(t.TempDir(), "aborted")
@@ -501,6 +532,9 @@ func TestRun(t *testing.T) {
 			if _, err := os.Stat(out + ext); !os.IsNotExist(err) {
 				t.Fatalf("partial report: %v", err)
 			}
+		}
+		if s := checkSession(t, ev, 3); !maps.Equal(s.ManifestSHA256, manifestIDs()) {
+			t.Fatalf("aborted-run identities = %v", s.ManifestSHA256)
 		}
 		data, err := os.ReadFile(filepath.Join(ev, "evidence.jsonl"))
 		if err != nil {
@@ -525,7 +559,6 @@ func TestRun(t *testing.T) {
 		if err != nil || len(stream) != 1024 {
 			t.Fatalf("retained stdout: %d %v", len(stream), err)
 		}
-		checkSession(t, ev, 3)
 	})
 	t.Run("cleanup failure", func(t *testing.T) {
 		old := closeRunner
@@ -602,7 +635,8 @@ func TestRun(t *testing.T) {
 	})
 	t.Run("pool", func(t *testing.T) {
 		poolPrefix := filepath.Join(dir, "pool")
-		pool := invoke(append(args, "-pool", "docs-single,code-single", "-previous-ref", "", "-out", poolPrefix), 0, "")
+		poolEv := t.TempDir()
+		pool := invoke(append(slices.Clone(args), "-pool", "docs-single,code-single", "-previous-ref", "", "-out", poolPrefix, "-evidence", poolEv), 0, "")
 		for _, s := range []string{"gold", "judged_nonrelevant", "candidate", "previous", "bm25", "rg", "score"} {
 			if regexp.MustCompile(`\b` + s + `\b`).MatchString(pool) {
 				t.Errorf("pool reveals %q: %s", s, pool)
@@ -613,6 +647,9 @@ func TestRun(t *testing.T) {
 		}
 		if _, err := os.Stat(poolPrefix + ".json"); !os.IsNotExist(err) {
 			t.Fatal("pool wrote results")
+		}
+		if s := checkSession(t, poolEv, 0); !maps.Equal(s.ManifestSHA256, manifestIDs()) {
+			t.Fatalf("pool session identities = %v", s.ManifestSHA256)
 		}
 	})
 	t.Run("synonym overlay", func(t *testing.T) {
@@ -734,6 +771,24 @@ func TestRun(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "cache", "docs", "a.txt"), []byte("Alpha beta gamma\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		invoke(args, 2, "sha256 mismatch: docs/a.txt")
+		ev := t.TempDir()
+		invoke(append(slices.Clone(args), "-evidence", ev), 2, "sha256 mismatch: docs/a.txt")
+		if s := checkSession(t, ev, 2); len(s.ManifestSHA256) != 0 {
+			t.Fatalf("refusal claimed verified corpora: %v", s.ManifestSHA256)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "cache", "docs", "a.txt"), []byte("alpha beta gamma\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("partial verification refusal", func(t *testing.T) {
+		if err := os.WriteFile(filepath.Join(dir, "cache", "code", "garp", "a.txt"), []byte("Alpha beta gamma\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		ev := t.TempDir()
+		invoke(append(slices.Clone(args), "-evidence", ev), 2, "sha256 mismatch: code/garp/a.txt")
+		want := map[string]string{"docs": manifestDigest(t, filepath.Join(dir, "manifests", "docs.json"))}
+		if s := checkSession(t, ev, 2); !maps.Equal(s.ManifestSHA256, want) {
+			t.Fatalf("partial identities = %v", s.ManifestSHA256)
+		}
 	})
 }
