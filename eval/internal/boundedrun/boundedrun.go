@@ -36,14 +36,17 @@ type Summary struct {
 }
 
 // Runner owns one scope. Close must be checked and cancels active executions;
-// callers should join Run calls before closing their Evidence. No limit failure
-// is retried. A cleanup failure poisons every subsequent launch.
+// it joins admitted execution cleanup and aggregate measurement collection before
+// ending the holder. Preflight hashing and evidence writes are not joined, so
+// callers must still join Run calls before closing their Evidence. No limit
+// failure is retried. A cleanup failure poisons every subsequent launch.
 type Runner struct {
 	cfg              Config
 	backend          *platformRunner
 	slots            chan struct{}
 	done             chan struct{}
 	mu               sync.Mutex
+	active           sync.WaitGroup // Add under mu after the closed check, after hashing.
 	closed, poisoned bool
 	sequence         uint64
 	summary          Summary
@@ -89,6 +92,7 @@ func (r *Runner) Close() error {
 		r.closed = true
 		close(r.done)
 		r.mu.Unlock()
+		r.active.Wait()
 		r.closeErr = r.backend.close(r.cfg.Grace)
 	})
 	return r.closeErr
@@ -100,6 +104,7 @@ func (r *Runner) Close() error {
 // Spec. Executables must remain unchanged during a run (not a security sandbox).
 func (r *Runner) Run(ctx context.Context, spec Spec) (res Result, err error) {
 	start := time.Now()
+	admitted := false
 	res = Result{ExitCode: -1, Outcome: OutcomeSetupFailed, Backend: "linux-cgroup-v2", ScopeUnit: r.backend.unitName()}
 	defer func() {
 		res.Elapsed = time.Since(start)
@@ -110,7 +115,10 @@ func (r *Runner) Run(ctx context.Context, spec Spec) (res Result, err error) {
 		if res.Outcome.IsResourceLimit() {
 			err = &LimitError{Label: spec.Label, Binary: spec.Binary, Outcome: res.Outcome, Result: res}
 		}
-		mem, tasks := r.backend.peaks()
+		var mem, tasks uint64
+		if admitted {
+			mem, tasks = r.backend.peaks()
+		}
 		r.mu.Lock()
 		r.summary.Runs++
 		r.summary.PeakMemoryBytes = max(r.summary.PeakMemoryBytes, mem)
@@ -119,6 +127,9 @@ func (r *Runner) Run(ctx context.Context, spec Spec) (res Result, err error) {
 			r.poisoned = true
 		}
 		r.mu.Unlock()
+		if admitted {
+			r.active.Done()
+		}
 		if r.cfg.Evidence != nil {
 			rec := Record{Label: spec.Label, Source: spec.Source, Binary: spec.Binary, Args: spec.Args, Dir: spec.Dir, Expected: spec.Expect, Profile: r.cfg.Profile, Result: res}
 			if err != nil {
@@ -174,6 +185,8 @@ func (r *Runner) Run(ctx context.Context, spec Spec) (res Result, err error) {
 	}
 	r.sequence++
 	seq := r.sequence
+	r.active.Add(1)
+	admitted = true
 	r.mu.Unlock()
 	err = r.backend.run(ctx, r, launch, seq, &res)
 	return

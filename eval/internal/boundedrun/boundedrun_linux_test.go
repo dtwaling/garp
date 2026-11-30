@@ -399,6 +399,67 @@ func TestRunTerminationFailureIsFinite(t *testing.T) {
 		t.Fatalf("%+v %v", res, err)
 	}
 }
+func TestCloseJoinsActiveCleanup(t *testing.T) {
+	rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
+	result := make(chan Result, 1)
+	go func() {
+		res, err := rn.Run(context.Background(), Spec{Binary: "/bin/sleep", Args: []string{"30"}})
+		if !errors.Is(err, ErrUnavailable) {
+			t.Errorf("active cancellation: %v", err)
+		}
+		result <- res
+	}()
+	leaf := filepath.Join(rn.backend.dir, "run-1")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		m, _ := readCounters(leaf, "cgroup.events")
+		if m["populated"] == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("active execution did not populate leaf")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	var queued sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		queued.Add(1)
+		go func() {
+			defer queued.Done()
+			res, err := rn.Run(context.Background(), Spec{Binary: "/bin/true"})
+			if res.Launched || !errors.Is(err, ErrUnavailable) {
+				t.Errorf("queued execution: %+v %v", res, err)
+			}
+		}()
+	}
+	var closers sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		closers.Add(1)
+		go func() {
+			defer closers.Done()
+			if err := rn.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	closers.Wait()
+	summary := rn.Summary()
+	if summary.PeakMemoryBytes == 0 || summary.PeakTasks == 0 {
+		t.Fatalf("aggregate measurements lost: %+v", summary)
+	}
+	res := <-result
+	if !res.Launched || res.Outcome != OutcomeCanceled || res.MemoryPeakBytes == 0 || res.PidsPeak == 0 {
+		t.Fatalf("cancellation measurements lost: %+v", res)
+	}
+	queued.Wait()
+	if rn.Summary().Runs != 5 {
+		t.Fatal(rn.Summary())
+	}
+	if _, err := os.Stat(leaf); !os.IsNotExist(err) {
+		t.Fatalf("leaf survives Close: %v", err)
+	}
+}
+
 func TestRunConcurrency(t *testing.T) {
 	rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 3})
 	for name, want := range map[string]string{"memory.max": strconv.FormatInt(3*DefaultProfile().MemoryBytes+(32<<20), 10), "memory.swap.max": "0", "pids.max": strconv.Itoa(3*DefaultProfile().MaxTasks + 16)} {
