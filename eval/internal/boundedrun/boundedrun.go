@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -90,6 +93,11 @@ func (r *Runner) Close() error {
 	})
 	return r.closeErr
 }
+
+// Run resolves bare binary names using the harness PATH, like exec.Command;
+// relative paths containing a slash are relative to Spec.Dir. The resolved
+// absolute path is both hashed and launched; evidence preserves the supplied
+// Spec. Executables must remain unchanged during a run (not a security sandbox).
 func (r *Runner) Run(ctx context.Context, spec Spec) (res Result, err error) {
 	start := time.Now()
 	res = Result{ExitCode: -1, Outcome: OutcomeSetupFailed, Backend: "linux-cgroup-v2", ScopeUnit: r.backend.unitName()}
@@ -119,7 +127,20 @@ func (r *Runner) Run(ctx context.Context, spec Spec) (res Result, err error) {
 			err = errors.Join(err, r.cfg.Evidence.Write(rec, res.Stdout, res.Stderr))
 		}
 	}()
-	res.BinarySHA256, _, err = FileSHA256(spec.Binary)
+	launch := spec
+	if !strings.ContainsRune(launch.Binary, '/') {
+		launch.Binary, err = exec.LookPath(launch.Binary)
+		if err != nil {
+			return
+		}
+	}
+	if !filepath.IsAbs(launch.Binary) {
+		launch.Binary, err = filepath.Abs(filepath.Join(spec.Dir, launch.Binary))
+		if err != nil {
+			return
+		}
+	}
+	res.BinarySHA256, _, err = FileSHA256(launch.Binary)
 	if err != nil {
 		return
 	}
@@ -154,6 +175,6 @@ func (r *Runner) Run(ctx context.Context, spec Spec) (res Result, err error) {
 	r.sequence++
 	seq := r.sequence
 	r.mu.Unlock()
-	err = r.backend.run(ctx, r, spec, seq, &res)
+	err = r.backend.run(ctx, r, launch, seq, &res)
 	return
 }

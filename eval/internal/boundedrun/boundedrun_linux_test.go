@@ -232,6 +232,44 @@ func TestRunLimits(t *testing.T) {
 		})
 	}
 }
+func TestRunBinaryDigest(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "target")
+	if err := os.Mkdir(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for path, text := range map[string]string{filepath.Join(base, "tool"): "cwd-copy", filepath.Join(target, "tool"): "target-copy"} {
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nprintf '"+text+"'\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(base)
+	t.Setenv("PATH", target+":"+os.Getenv("PATH"))
+	rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
+	for _, tt := range []struct{ name, binary, dir, want string }{
+		{"relative_other_dir", "./tool", target, "target-copy"},
+		{"relative_relative_dir", "./tool", "target", "target-copy"},
+		{"relative_default_dir", "./tool", "", "cwd-copy"},
+		{"absolute_other_dir", filepath.Join(base, "tool"), target, "cwd-copy"},
+		{"path_lookup", "tool", base, "target-copy"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(base, "tool")
+			if tt.want == "target-copy" {
+				path = filepath.Join(target, "tool")
+			}
+			wantHash, _, err := FileSHA256(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := rn.Run(context.Background(), Spec{Binary: tt.binary, Dir: tt.dir})
+			if err != nil || !res.Launched || res.Outcome != OutcomeExited || res.ExitCode != 0 || string(res.Stdout) != tt.want || res.BinarySHA256 != wantHash {
+				t.Fatalf("stdout=%q digest=%s want=%s result=%+v err=%v", res.Stdout, res.BinarySHA256, wantHash, res, err)
+			}
+		})
+	}
+}
+
 func TestRunContextCancel(t *testing.T) {
 	rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
 	ctx, cancel := context.WithCancel(context.Background())
