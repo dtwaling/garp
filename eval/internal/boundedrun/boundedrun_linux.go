@@ -80,6 +80,42 @@ var (
 	selfCgroupNSPath = "/proc/self/ns/cgroup"
 )
 
+// mountEntry is one parsed mountinfo line, retaining only the fields the
+// completeness proof needs.
+type mountEntry struct {
+	id, parent               int
+	root, mountPoint, fstype string
+}
+
+// topmostAt identifies the actually accessible mount among the mounts stacked
+// at one mountpoint. Mounting over a mountpoint parents the new mount to the
+// previous topmost there (proc_pid_mountinfo(5)), so the mounts stacked at one
+// mountpoint form a chain and its top -- the mount path resolution actually
+// reaches at that path -- is the one no sibling lists as its parent. Numeric
+// mount IDs are never consulted for ordering: the kernel allocates them from
+// a reusable pool and frees them on unmount, so their numeric order carries
+// no information. A stack that does not resolve to exactly one topmost mount
+// cannot be classified and is reported as unresolvable.
+func topmostAt(stacked []*mountEntry) (*mountEntry, bool) {
+	if len(stacked) == 0 {
+		return nil, false
+	}
+	below := make(map[int]bool, len(stacked))
+	for _, m := range stacked {
+		below[m.parent] = true
+	}
+	var top []*mountEntry
+	for _, m := range stacked {
+		if !below[m.id] {
+			top = append(top, m)
+		}
+	}
+	if len(top) != 1 {
+		return nil, false
+	}
+	return top[0], true
+}
+
 // checkUnifiedRootView proves from kernel mount and namespace state that
 // /sys/fs/cgroup presents the complete unified hierarchy from its real
 // global root, and that every policy read under it resolves on that cgroup2
@@ -89,21 +125,37 @@ var (
 // hidden while the mount still reports root "/", and a bind mount can
 // present an arbitrary subtree the same way. Only the initial cgroup
 // namespace roots cgroup2 mounts at the true global root, so any other
-// namespace identity fails closed, as does mount state that replaces the
-// effective cgroup2 mount at /sys/fs/cgroup, mounts anything under it that
-// could divert a policy read -- a cgroup2 submount, a mount of any other
-// filesystem, or a bind from a cgroup v1 hierarchy, including single-file
-// binds over control files themselves -- or covers it from an ancestor path
-// (/, /sys, /sys/fs) mounted after the effective mount. Only legacy v1
-// hierarchy mounts under the unified mount are admitted alongside it: an
-// fstype cgroup mount rooted at its own hierarchy root is necessarily a
-// directory subtree exposing no cgroup2 control files, so policy reads
-// reaching into one fail closed as missing controls, and binds always
-// report a root other than "/" and are refused instead. Mount entries that
-// cannot be parsed are refused rather than skipped: an entry that cannot be
-// classified may be a mask. A presentation that cannot be proven complete
-// never reaches policy accounting: no set of readable-looking control files
-// can rule out hidden enforcing ancestors above a truncated root.
+// namespace identity fails closed.
+//
+// Mount topology is established from parent relations in mountinfo, never
+// from numeric mount IDs, which the kernel reuses after unmount
+// (proc_pid_mountinfo(5)). The effective mount is the top of the stack at
+// /sys/fs/cgroup, so a stacked truncated-root mount cannot borrow
+// completeness from a complete mount hidden below it. Every mount listed at
+// an ancestor path (/, /sys, /sys/fs) is checked against the effective
+// mount's actual parent chain: a topmost ancestor mount outside that chain
+// redirects path resolution into its own filesystem, covering the unified
+// mount entirely, so it is refused. The parent chain may legitimately end
+// at an unlisted parent ID -- the namespace root mount can parent outside
+// the snapshot after unshare or pivot_root, and mountinfo is the kernel's
+// complete enumeration of the namespace, so no unlisted mount exists to
+// cover anything -- while every listed ancestor-path mount is still
+// verified. Chain mounts that do not live on the unified path, cyclic
+// parent relations, and unparseable or duplicate-ID entries are refused
+// rather than classified.
+//
+// Mount state that replaces the effective cgroup2 mount at /sys/fs/cgroup,
+// or mounts anything under it that could divert a policy read -- a cgroup2
+// submount, a mount of any other filesystem, or a bind from a cgroup v1
+// hierarchy, including single-file binds over control files themselves --
+// fails closed. Only legacy v1 hierarchy mounts under the unified mount are
+// admitted alongside it: an fstype cgroup mount rooted at its own hierarchy
+// root is necessarily a directory subtree exposing no cgroup2 control
+// files, so policy reads reaching into one fail closed as missing
+// controls, and binds always report a root other than "/" and are refused
+// instead. A presentation that cannot be proven complete never reaches
+// policy accounting: no set of readable-looking control files can rule out
+// hidden enforcing ancestors above a truncated root.
 func checkUnifiedRootView() error {
 	target, err := os.Readlink(selfCgroupNSPath)
 	if err != nil {
@@ -117,19 +169,19 @@ func checkUnifiedRootView() error {
 		return fmt.Errorf("%w: mount state: %v", ErrUnavailable, err)
 	}
 	const unifiedMount = "/sys/fs/cgroup"
-	// Ancestor paths of the unified mount: a mount created after the
-	// effective cgroup2 mount (kernel mount IDs increase with creation) at
-	// any of them covers the unified mount entirely.
-	var unifiedAncestors []string
+	// Strict ancestor paths of the unified mount: a mount at any of them can
+	// cover the unified mount, redirecting every policy read under it into
+	// its own filesystem.
+	var prefixes []string
 	for p := filepath.Dir(unifiedMount); ; p = filepath.Dir(p) {
-		unifiedAncestors = append(unifiedAncestors, p)
+		prefixes = append(prefixes, p)
 		if p == "/" {
 			break
 		}
 	}
-	var effectiveType, effectiveRoot, diverting string
-	var effectiveID, coveringID = -1, -1
-	var coveringMount string
+	byID := make(map[int]*mountEntry)
+	at := make(map[string][]*mountEntry)
+	var diverting string
 	for _, line := range strings.Split(string(data), "\n") {
 		if line == "" {
 			continue
@@ -146,20 +198,22 @@ func checkUnifiedRootView() error {
 			return fmt.Errorf("%w: unparseable mount entry %q", ErrUnavailable, line)
 		}
 		id, idErr := strconv.Atoi(fields[0])
-		if idErr != nil || id < 0 {
+		parent, parentErr := strconv.Atoi(fields[1])
+		if idErr != nil || parentErr != nil || id < 0 || parent < 0 {
 			return fmt.Errorf("%w: unparseable mount ID in %q", ErrUnavailable, line)
 		}
 		root, mountPoint, fstype := fields[3], fields[4], fields[sep+1]
+		if _, dup := byID[id]; dup {
+			// Mount IDs are unique within one snapshot; reuse happens only
+			// after unmount. A duplicate entry cannot be classified.
+			return fmt.Errorf("%w: duplicate mount ID %d in %q", ErrUnavailable, id, line)
+		}
+		entry := &mountEntry{id: id, parent: parent, root: root, mountPoint: mountPoint, fstype: fstype}
+		byID[id] = entry
+		at[mountPoint] = append(at[mountPoint], entry)
 		switch {
-		case mountPoint == unifiedMount:
-			// The newest mount at the unified path is the effective one.
-			if id > effectiveID {
-				effectiveID, effectiveType, effectiveRoot = id, fstype, root
-			}
-		case slices.Contains(unifiedAncestors, mountPoint):
-			if id > coveringID {
-				coveringID, coveringMount = id, mountPoint
-			}
+		case mountPoint == unifiedMount || slices.Contains(prefixes, mountPoint):
+			// Classified by the topology proof below, never skipped.
 		case !strings.HasPrefix(mountPoint, unifiedMount+"/"):
 			// A mount elsewhere cannot divert a policy read under the
 			// unified mount.
@@ -180,17 +234,66 @@ func checkUnifiedRootView() error {
 			}
 		}
 	}
-	if effectiveType != "cgroup2" {
-		return fmt.Errorf("%w: effective mount at %s is %q, not cgroup2", ErrUnavailable, unifiedMount, effectiveType)
+	// The effective mount is the one path resolution actually reaches at the
+	// unified path: the top of the stack there, established by parent
+	// relations, never by numeric ID order.
+	effective, ok := topmostAt(at[unifiedMount])
+	if !ok {
+		if len(at[unifiedMount]) == 0 {
+			return fmt.Errorf("%w: no mount presents the unified hierarchy at %s", ErrUnavailable, unifiedMount)
+		}
+		return fmt.Errorf("%w: mount stack at %s has no single topmost mount", ErrUnavailable, unifiedMount)
 	}
-	if effectiveRoot != "/" {
-		return fmt.Errorf("%w: cgroup2 mount at %s roots at %q, not the complete hierarchy", ErrUnavailable, unifiedMount, effectiveRoot)
+	if effective.fstype != "cgroup2" {
+		return fmt.Errorf("%w: effective mount at %s is %q, not cgroup2", ErrUnavailable, unifiedMount, effective.fstype)
+	}
+	if effective.root != "/" {
+		return fmt.Errorf("%w: cgroup2 mount at %s roots at %q, not the complete hierarchy", ErrUnavailable, unifiedMount, effective.root)
 	}
 	if diverting != "" {
 		return fmt.Errorf("%w: mount %s under %s can divert policy reads off the unified hierarchy", ErrUnavailable, diverting, unifiedMount)
 	}
-	if coveringMount != "" && coveringID > effectiveID {
-		return fmt.Errorf("%w: mount at %s covers %s, so policy reads cannot reach the effective cgroup2 mount", ErrUnavailable, coveringMount, unifiedMount)
+	// The parent chain from the effective mount upward is the set of mounts
+	// its namespace path actually traverses. Every chain mount must live on
+	// that path; one parenting the unified mount from elsewhere would make
+	// the stated mountpoints inconsistent, and a cycle cannot exist in real
+	// mount state. The chain may end at an unlisted parent, which is not a
+	// covering risk: mountinfo enumerates the whole namespace, and every
+	// listed ancestor-path mount is verified below.
+	chain := map[int]bool{effective.id: true}
+	cur := effective
+	for cur.parent != cur.id {
+		parent, ok := byID[cur.parent]
+		if !ok {
+			break
+		}
+		if chain[parent.id] {
+			return fmt.Errorf("%w: cyclic parent relation between mounts %d and %d", ErrUnavailable, cur.id, parent.id)
+		}
+		if parent.mountPoint != unifiedMount && !slices.Contains(prefixes, parent.mountPoint) {
+			return fmt.Errorf("%w: mount %d at %s parents the unified mount from outside its path", ErrUnavailable, parent.id, parent.mountPoint)
+		}
+		chain[parent.id] = true
+		cur = parent
+	}
+	if cur.parent == cur.id && cur.mountPoint != "/" {
+		return fmt.Errorf("%w: self-parented mount %d sits at %q, not the namespace root", ErrUnavailable, cur.id, cur.mountPoint)
+	}
+	// A topmost mount at an ancestor path redirects path resolution into its
+	// own filesystem before the chain can be traversed, covering the
+	// unified mount entirely. Only a topmost mount on the chain preserves
+	// the path to the effective cgroup2 mount.
+	for _, prefix := range prefixes {
+		if len(at[prefix]) == 0 {
+			continue
+		}
+		top, ok := topmostAt(at[prefix])
+		if !ok {
+			return fmt.Errorf("%w: mount stack at %s has no single topmost mount", ErrUnavailable, prefix)
+		}
+		if !chain[top.id] {
+			return fmt.Errorf("%w: mount at %s covers %s, so policy reads cannot reach the effective cgroup2 mount", ErrUnavailable, prefix, unifiedMount)
+		}
 	}
 	return nil
 }

@@ -101,8 +101,13 @@ no mount that could divert a policy read: anything mounted under the
 unified path other than a legacy v1 hierarchy -- a cgroup2 submount, a
 mount of any other filesystem, or a bind from any filesystem including
 cgroup v1, single-file binds over `memory.max` or `memory.oom.group`
-themselves included -- is refused, as is a later mount at `/`, `/sys`, or
-`/sys/fs` covering the unified mount. Legacy v1 hierarchy mounts are the
+themselves included -- is refused, as is any mount at `/`, `/sys`, or
+`/sys/fs` that the unified mount's actual parent chain does not traverse.
+Mount topology is established from parent relations in `mountinfo`, never
+from numeric mount IDs, which the kernel reuses after unmount: the
+effective mount is the top of the stack at the unified path, and a
+topmost ancestor mount outside the parent chain covers the unified mount
+entirely. Legacy v1 hierarchy mounts are the
 one admitted submount class because their subtrees expose no cgroup2
 control files: policy reads entering them fail closed as missing controls.
 Namespaced, bind-mounted or otherwise
@@ -699,10 +704,14 @@ Timing is informational and omitted from deterministic JSON.
   on unified hosts), bind-mounted subtrees, non-cgroup2 effective mounts
   at `/sys/fs/cgroup`, any mount under it that could divert a policy read
   (foreign filesystems and binds of any kind, including single-file binds
-  over `memory.max`/`memory.oom.group`), and later mounts at `/`, `/sys`,
-  or `/sys/fs` covering the unified mount are refused before any scope is
-  created, even when the
-  visible policy files read unlimited. Legacy v1 hierarchy submounts are the
+  over `memory.max`/`memory.oom.group`), and any mount at `/`, `/sys`,
+  or `/sys/fs` outside the unified mount's parent chain are refused before
+  any scope is created, even when the
+  visible policy files read unlimited. Mount topology is proven from
+  parent relations in `mountinfo`, never from numeric mount IDs (which the
+  kernel reuses after unmount): the effective mount is the top of the
+  stack at the unified path, and a topmost ancestor mount outside the
+  parent chain covers the unified mount entirely. Legacy v1 hierarchy submounts are the
   one admitted class; hosts with unrelated mounts under the unified path
   must move them or the runner refuses to start. Completeness is proven only from the
   initial cgroup-namespace identity (fixed nsfs inode, as container tooling

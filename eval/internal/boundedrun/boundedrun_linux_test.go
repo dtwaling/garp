@@ -163,6 +163,31 @@ func TestUnifiedRootView(t *testing.T) {
 		{"legacy_v1_hierarchy_deep_submount", initCgroupNS, nativeMounts + "522 37 0:72 / /sys/fs/cgroup/app rw,relatime - cgroup memory rw,memory\n", false},
 		{"foreign_mount_covering_unified", initCgroupNS, nativeMounts + "523 28 8:2 /fake/fs /sys/fs rw,relatime - ext4 /dev/sda2 rw\n", true},
 		{"covering_ancestor_before_effective", initCgroupNS, "28 33 0:25 / /sys rw,nosuid,nodev,noexec,relatime shared:7 - sysfs sysfs rw\n" + nativeMounts, false},
+		// Mount IDs are allocated from a reusable pool, so these controls
+		// pin the topology semantics independent of numeric order: the
+		// parent relation, not the ID, decides which mount is topmost and
+		// which ancestor mounts the unified path actually traverses.
+		{"truncated_stack_reused_lower_id", initCgroupNS, "37 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n" +
+			"36 37 0:31 /enforcing/visible /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n", true},
+		{"covering_ancestor_reused_lower_id", initCgroupNS, "28 1 0:25 / /sys rw - sysfs sysfs rw\n" +
+			"37 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n" +
+			"27 28 8:2 /fake/sys /sys rw - ext4 /dev/sda2 rw\n", true},
+		{"native_parent_id_above_effective", initCgroupNS, "523 1 0:25 / /sys rw - sysfs sysfs rw\n" +
+			"37 523 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n", false},
+		{"full_chain_to_namespace_root", initCgroupNS, "33 2 252:1 / / rw,relatime - ext4 /dev/mapper/root rw\n" +
+			"28 33 0:25 / /sys rw - sysfs sysfs rw\n" +
+			"37 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n", false},
+		{"covering_mount_at_namespace_root", initCgroupNS, "33 2 252:1 / / rw,relatime - ext4 /dev/mapper/root rw\n" +
+			"28 33 0:25 / /sys rw - sysfs sysfs rw\n" +
+			"37 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n" +
+			"27 33 8:2 /other/root / rw - ext4 /dev/sda2 rw\n", true},
+		{"stacked_complete_cgroup2_topmost", initCgroupNS, nativeMounts + "524 37 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n", false},
+		{"ambiguous_stack_at_unified", initCgroupNS, nativeMounts + "525 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n", true},
+		{"duplicate_mount_id", initCgroupNS, nativeMounts + "37 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n", true},
+		{"parent_cycle", initCgroupNS, "37 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n" +
+			"28 37 0:25 / /sys rw - sysfs sysfs rw\n", true},
+		{"parent_mounted_off_unified_path", initCgroupNS, "37 40 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n" +
+			"40 1 8:2 /srv /var/srv rw - ext4 /dev/sda2 rw\n", true},
 		{"unparseable_mount_entry", initCgroupNS, nativeMounts + "garbage entry without separator\n", true},
 		{"unreadable_mount_state", initCgroupNS, "", true},
 	} {
@@ -246,6 +271,53 @@ func TestRunRefusesPolicyDivertingMount(t *testing.T) {
 	res, err := rn.Run(context.Background(), spec)
 	if res.Launched || !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "divert policy reads") {
 		t.Fatalf("per-execution guard admitted a policy-diverting mount: launched=%t %v", res.Launched, err)
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Fatal("marker exists: refused work still launched")
+	}
+}
+
+// A truncated cgroup2 mount stacked over the complete one at the unified
+// path -- here with a reused, numerically lower mount ID -- must be refused
+// at initialization before any launcher process exists: the parent relation
+// makes it the topmost mount, presenting a subtree root while the complete
+// hierarchy below it stays hidden.
+func TestNewRefusesTruncatedStackMount(t *testing.T) {
+	pointRootViewAt(t, initCgroupNS, "37 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"+
+		"36 37 0:31 /enforcing/visible /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n")
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "launcher-started")
+	launcher := filepath.Join(dir, "launcher")
+	script := "#!/bin/sh\nprintf started > '" + marker + "'\nexit 23\n"
+	if err := os.WriteFile(launcher, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: 100 * time.Millisecond, SystemdRun: launcher})
+	if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "roots at") {
+		t.Fatalf("truncated stack admitted at initialization: %v", err)
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Fatal("launcher started despite a topmost truncated-root mount-state fixture")
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("refusal must precede launcher startup: %s (%v)", elapsed, err)
+	}
+}
+
+// The same stacked truncated root, appearing in mount state after
+// initialization, must fail the per-execution guard before any target is
+// launched.
+func TestRunRefusesTruncatedStackMount(t *testing.T) {
+	rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
+	pointRootViewAt(t, initCgroupNS, "37 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"+
+		"36 37 0:31 /enforcing/visible /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n")
+	marker := filepath.Join(t.TempDir(), "target-started")
+	spec := helperSpec("marker")
+	spec.Env = append(spec.Env, "BOUNDED_MARKER="+marker)
+	res, err := rn.Run(context.Background(), spec)
+	if res.Launched || !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "roots at") {
+		t.Fatalf("per-execution guard admitted a truncated stack: launched=%t %v", res.Launched, err)
 	}
 	if _, statErr := os.Stat(marker); statErr == nil {
 		t.Fatal("marker exists: refused work still launched")
