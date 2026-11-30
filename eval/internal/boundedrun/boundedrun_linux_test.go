@@ -360,6 +360,62 @@ func TestRunBinaryDigest(t *testing.T) {
 	}
 }
 
+func TestRunInputDigests(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "target")
+	if err := os.Mkdir(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []struct{ path, text string }{
+		{filepath.Join(base, "tool"), "#!/bin/sh\nprintf 'cwd-copy'\n"},
+		{filepath.Join(target, "tool"), "#!/bin/sh\nprintf 'target-copy'\n"},
+		{filepath.Join(base, "fixture"), "harness"},
+		{filepath.Join(target, "fixture"), "target"},
+		{filepath.Join(target, "only-target"), "exclusive"},
+		{filepath.Join(base, "special"), "regular"},
+	} {
+		if err := os.WriteFile(f.path, []byte(f.text), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The special-kind refusal must resolve in Spec.Dir even though a regular
+	// file with the same name exists in the harness cwd.
+	if out, err := exec.Command("mkfifo", filepath.Join(target, "special")).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo: %v %s", err, out)
+	}
+	t.Chdir(base)
+	rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
+	for _, tt := range []struct {
+		name, input, dir, wantFile string
+		refuse                     bool
+	}{
+		{"relative_absolute_dir", "fixture", target, filepath.Join(target, "fixture"), false},
+		{"relative_relative_dir", "fixture", "target", filepath.Join(target, "fixture"), false},
+		{"relative_empty_dir", "fixture", "", filepath.Join(base, "fixture"), false},
+		{"absolute_input_other_dir", filepath.Join(base, "fixture"), target, filepath.Join(base, "fixture"), false},
+		{"target_only_file", "only-target", target, filepath.Join(target, "only-target"), false},
+		{"special_refusal_resolved_in_dir", "special", target, "", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := rn.Run(context.Background(), Spec{Binary: "./tool", Dir: tt.dir, Inputs: []string{tt.input}})
+			if tt.refuse {
+				if res.Launched || res.Outcome != OutcomeSetupFailed || !strings.Contains(fmt.Sprint(err), "not a regular file") {
+					t.Fatalf("refusal = launched=%v outcome=%s err=%v", res.Launched, res.Outcome, err)
+				}
+				return
+			}
+			want, wantBytes, e := FileSHA256(tt.wantFile)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if err != nil || !res.Launched || res.Outcome != OutcomeExited || res.ExitCode != 0 ||
+				len(res.InputDigests) != 1 || res.InputDigests[0].SHA256 != want || res.InputDigests[0].Bytes != wantBytes || res.InputDigests[0].Path != tt.input {
+				t.Fatalf("input=%s dir=%s digests=%+v want=%s result=%+v err=%v", tt.input, tt.dir, res.InputDigests, want, res, err)
+			}
+		})
+	}
+}
+
 func TestRunContextCancel(t *testing.T) {
 	rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
 	ctx, cancel := context.WithCancel(context.Background())

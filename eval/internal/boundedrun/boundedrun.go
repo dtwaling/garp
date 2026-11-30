@@ -101,7 +101,11 @@ func (r *Runner) Close() error {
 // Run resolves bare binary names using the harness PATH, like exec.Command;
 // relative paths containing a slash are relative to Spec.Dir. The resolved
 // absolute path is both hashed and launched; evidence preserves the supplied
-// Spec. Executables must remain unchanged during a run (not a security sandbox).
+// Spec. Relative input fixtures are likewise hashed as Spec.Dir-relative,
+// matching the launched process's working directory; an empty Dir keeps
+// harness-cwd behavior for both. Input digests keep the supplied path
+// spelling: the record's Dir field carries the resolution base.
+// Executables must remain unchanged during a run (not a security sandbox).
 func (r *Runner) Run(ctx context.Context, spec Spec) (res Result, err error) {
 	start := time.Now()
 	admitted := false
@@ -175,7 +179,14 @@ func (r *Runner) Run(ctx context.Context, spec Spec) (res Result, err error) {
 		if err = preflight(); err != nil {
 			return
 		}
-		hash, n, e := FileSHA256(path)
+		// The launched process reads relative inputs from Spec.Dir, so hash
+		// the file there rather than the harness cwd. Joining an empty Dir
+		// keeps the supplied cwd-relative behavior unchanged.
+		hashPath := path
+		if !filepath.IsAbs(hashPath) {
+			hashPath = filepath.Join(spec.Dir, hashPath)
+		}
+		hash, n, e := FileSHA256(hashPath)
 		if e != nil {
 			err = e
 			return
