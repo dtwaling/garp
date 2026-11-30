@@ -136,13 +136,14 @@ func pointRootViewAt(t *testing.T, nsTarget, mountinfo string) {
 	t.Cleanup(func() { selfCgroupNSPath, mountInfoPath = oldNS, oldMI })
 }
 
+// nativeMounts is the native host's own mount state, including a legacy v1
+// hierarchy mounted under the unified root: the one admitted submount class,
+// a cgroup v1 hierarchy rooted at its own root, masks no unified control
+// files outside its own subtree and exposes none inside it.
+const nativeMounts = "37 28 0:31 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:9 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot\n" +
+	"3179 37 0:71 / /sys/fs/cgroup/net_cls rw,relatime shared:2802 - cgroup net_cls rw,net_cls\n"
+
 func TestUnifiedRootView(t *testing.T) {
-	// The native host's own mount state, including a legacy v1 hierarchy
-	// mounted under the unified root: the one admitted submount class, a
-	// cgroup v1 hierarchy rooted at its own root, masks no unified control
-	// files outside its own subtree and exposes none inside it.
-	const nativeMounts = "37 28 0:31 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:9 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot\n" +
-		"3179 37 0:71 / /sys/fs/cgroup/net_cls rw,relatime shared:2802 - cgroup net_cls rw,net_cls\n"
 	for _, tt := range []struct {
 		name, ns, mountinfo string
 		wantErr             bool
@@ -786,7 +787,11 @@ func TestNewRefusesMissingKillPrimitive(t *testing.T) {
 // Fake launchers verify that initialization failures retain the launcher's
 // capped stderr prefix and actual exit error instead of only the missing
 // holder identity: a rejected user-bus connection, for example, must stay
-// visible in the ErrUnavailable failure.
+// visible in the ErrUnavailable failure. Each fake-launcher case points the
+// root-view gate at the native-view fixture so the launcher diagnostics stay
+// exercised even on hosts whose own namespace or mount state the gate would
+// refuse; the live backend case deliberately keeps the real root-view and
+// backend checks.
 func TestNewSetupDiagnostics(t *testing.T) {
 	newFakeLauncher := func(t *testing.T, script string) string {
 		t.Helper()
@@ -798,6 +803,7 @@ func TestNewSetupDiagnostics(t *testing.T) {
 	}
 	grace := 250 * time.Millisecond
 	t.Run("exit_with_stderr", func(t *testing.T) {
+		pointRootViewAt(t, initCgroupNS, nativeMounts)
 		launcher := newFakeLauncher(t, "echo 'Failed to connect to user bus: assessment sentinel' >&2\nexit 42\n")
 		_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: grace, SystemdRun: launcher})
 		if !errors.Is(err, ErrUnavailable) {
@@ -810,6 +816,7 @@ func TestNewSetupDiagnostics(t *testing.T) {
 		}
 	})
 	t.Run("stderr_truncated_at_cap", func(t *testing.T) {
+		pointRootViewAt(t, initCgroupNS, nativeMounts)
 		p := DefaultProfile()
 		p.StderrBytes = 64
 		text := "truncation-head:" + strings.Repeat("a", 256) + "truncation-tail"
@@ -832,6 +839,7 @@ func TestNewSetupDiagnostics(t *testing.T) {
 		}
 	})
 	t.Run("partial_identity", func(t *testing.T) {
+		pointRootViewAt(t, initCgroupNS, nativeMounts)
 		launcher := newFakeLauncher(t, "echo 4242\necho 'partial sentinel' >&2\nexit 7\n")
 		_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: grace, SystemdRun: launcher})
 		if !errors.Is(err, ErrUnavailable) {
@@ -844,6 +852,7 @@ func TestNewSetupDiagnostics(t *testing.T) {
 		}
 	})
 	t.Run("timeout_inherited_writer", func(t *testing.T) {
+		pointRootViewAt(t, initCgroupNS, nativeMounts)
 		marker := filepath.Join(t.TempDir(), "writer-pid")
 		launcher := newFakeLauncher(t, "echo 'inherited-writer sentinel' >&2\nsleep 30 &\necho $! > '"+marker+"'\nexit 0\n")
 		start := time.Now()
@@ -880,6 +889,7 @@ func TestNewSetupDiagnostics(t *testing.T) {
 		// The launcher outlives the first holder wait but exits before the
 		// forced stderr close: its exit evidence must survive the bounded
 		// cleanup windows instead of being sampled only before them.
+		pointRootViewAt(t, initCgroupNS, nativeMounts)
 		grace := 800 * time.Millisecond
 		marker := filepath.Join(t.TempDir(), "writer-pid")
 		launcher := newFakeLauncher(t, "exec 1>&-\necho 'late-exit sentinel' >&2\nsleep 30 &\necho $! > '"+marker+"'\nsleep 0.9\nexit 42\n")
@@ -914,6 +924,7 @@ func TestNewSetupDiagnostics(t *testing.T) {
 		assertDescendantGone(t, data)
 	})
 	t.Run("whitespace_prefix_keeps_truncation", func(t *testing.T) {
+		pointRootViewAt(t, initCgroupNS, nativeMounts)
 		p := DefaultProfile()
 		p.StderrBytes = 64
 		text := strings.Repeat(" ", 64) + "hidden-tail-sentinel"
@@ -932,6 +943,7 @@ func TestNewSetupDiagnostics(t *testing.T) {
 		}
 	})
 	t.Run("missing_executable", func(t *testing.T) {
+		pointRootViewAt(t, initCgroupNS, nativeMounts)
 		_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: grace, SystemdRun: filepath.Join(t.TempDir(), "absent")})
 		if !errors.Is(err, ErrUnavailable) {
 			t.Fatal(err)
@@ -947,6 +959,7 @@ func TestNewSetupDiagnostics(t *testing.T) {
 		// A launcher that never reports identity and never exits must be
 		// terminated and reaped by the time the constructor returns, with its
 		// signal exit retained as evidence.
+		pointRootViewAt(t, initCgroupNS, nativeMounts)
 		marker := filepath.Join(t.TempDir(), "launcher-pid")
 		launcher := newFakeLauncher(t, "echo $$ > '"+marker+"'\nexec /bin/sleep 30\n")
 		start := time.Now()
@@ -978,6 +991,7 @@ func TestNewSetupDiagnostics(t *testing.T) {
 	t.Run("no_unit_teardown_quiet", func(t *testing.T) {
 		// Early launcher failure before any unit could exist must not add
 		// unit-teardown noise to the setup diagnostics.
+		pointRootViewAt(t, initCgroupNS, nativeMounts)
 		launcher := newFakeLauncher(t, "echo 'no-unit sentinel' >&2\nexit 42\n")
 		_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: grace, SystemdRun: launcher})
 		if !errors.Is(err, ErrUnavailable) {
@@ -996,6 +1010,7 @@ func TestNewSetupDiagnostics(t *testing.T) {
 		// A unit that verifies as still loaded/active after a failed stop is
 		// an explicit teardown failure carrying the observed state and stop
 		// evidence, never a silent pass.
+		pointRootViewAt(t, initCgroupNS, nativeMounts)
 		fakeDir := t.TempDir()
 		script := "#!/bin/sh\n" +
 			"if [ \"$2\" = stop ]; then echo 'Failed to stop: injected unit failure' >&2\nexit 1\nfi\n" +
@@ -1024,6 +1039,7 @@ func TestNewSetupDiagnostics(t *testing.T) {
 	t.Run("unit_stop_timeout_bounded", func(t *testing.T) {
 		// An unresponsive systemctl must be cut at the stop/verify bounds and
 		// reported, never waited out.
+		pointRootViewAt(t, initCgroupNS, nativeMounts)
 		fakeDir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(fakeDir, "systemctl"), []byte("#!/bin/sh\nexec /bin/sleep 30\n"), 0700); err != nil {
 			t.Fatal(err)
@@ -1050,6 +1066,7 @@ func TestNewSetupDiagnostics(t *testing.T) {
 		// output pipes must not hold the cleanup window open: the stop
 		// invocation is force-closed at its output-join bound and the
 		// teardown still finishes within the overall budget.
+		pointRootViewAt(t, initCgroupNS, nativeMounts)
 		fakeDir := t.TempDir()
 		marker := filepath.Join(t.TempDir(), "writer-pid")
 		script := "#!/bin/sh\n" +
@@ -1095,6 +1112,7 @@ func TestNewSetupDiagnostics(t *testing.T) {
 		// control group still reports processes, teardown is an explicit
 		// failure carrying the observed state, emptiness evidence and
 		// stop evidence, never a silent pass on failed.
+		pointRootViewAt(t, initCgroupNS, nativeMounts)
 		cgRoot := t.TempDir()
 		unitCgroup := "/probe.slice/failed-populated.scope"
 		if err := os.MkdirAll(filepath.Join(cgRoot, unitCgroup), 0700); err != nil {
@@ -1136,6 +1154,7 @@ func TestNewSetupDiagnostics(t *testing.T) {
 		// Control: a failed unit whose control group the kernel reports
 		// empty is gone, so failed state backed by the populated counter
 		// does not fail the teardown.
+		pointRootViewAt(t, initCgroupNS, nativeMounts)
 		cgRoot := t.TempDir()
 		unitCgroup := "/probe.slice/failed-empty.scope"
 		if err := os.MkdirAll(filepath.Join(cgRoot, unitCgroup), 0700); err != nil {
