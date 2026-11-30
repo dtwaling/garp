@@ -50,10 +50,28 @@ type SessionSummary struct {
 	Error           string  `json:"error,omitempty"`
 }
 
+// FileSHA256 hashes regular, unchanged local files (including symlink targets).
+// Preflight filesystem I/O is outside execution deadlines and is not cancelable.
 func FileSHA256(path string) (string, int64, error) {
-	f, err := os.Open(path)
+	info, err := os.Stat(path)
 	if err != nil {
 		return "", 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return "", 0, fmt.Errorf("%s: provenance source is not a regular file", path)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|provenanceOpenFlags, 0)
+	if err != nil {
+		return "", 0, err
+	}
+	// Recheck the opened descriptor before reading. On Linux, O_NONBLOCK
+	// prevents a replacement FIFO from blocking open between Stat and OpenFile.
+	info, err = f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("%s: provenance source is not a regular file", path)
+	}
+	if err != nil {
+		return "", 0, errors.Join(err, f.Close())
 	}
 	h := sha256.New()
 	n, readErr := io.Copy(h, f)

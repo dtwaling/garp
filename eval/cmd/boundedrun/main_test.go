@@ -215,6 +215,58 @@ func TestBatchStopsOnUnexpectedLimit(t *testing.T) {
 		t.Fatal(rs)
 	}
 }
+func TestBatchRefusesSpecialProvenance(t *testing.T) {
+	requireBackend(t)
+	for _, binary := range []bool{false, true} {
+		t.Run(fmt.Sprintf("binary=%t", binary), func(t *testing.T) {
+			dir := t.TempDir()
+			fifo := filepath.Join(dir, "fifo")
+			if out, err := exec.Command("mkfifo", fifo).CombinedOutput(); err != nil {
+				t.Fatalf("mkfifo: %v %s", err, out)
+			}
+			marker := filepath.Join(dir, "marker")
+			var batch bytes.Buffer
+			// Both concurrent workers must refuse before launching, and join so
+			// the final session survives sibling cancellation. The third is queued.
+			for _, source := range []string{fifo, "/dev/zero"} {
+				argv := helper(t, "marker", marker)
+				fixtures := []string{source}
+				if binary {
+					argv, fixtures = []string{source}, nil
+				}
+				if err := json.NewEncoder(&batch).Encode(map[string]any{"argv": argv, "fixtures": fixtures}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := json.NewEncoder(&batch).Encode(map[string]any{"argv": helper(t, "marker", marker)}); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "batch.jsonl")
+			if err := os.WriteFile(path, batch.Bytes(), 0600); err != nil {
+				t.Fatal(err)
+			}
+			ev := filepath.Join(dir, "ev")
+			var stderr bytes.Buffer
+			if code := run([]string{"-evidence", ev, "-batch", path, "-concurrency", "2"}, &stderr); code != 2 {
+				t.Fatalf("exit %d: %s", code, &stderr)
+			}
+			session(t, ev, 2)
+			rs := records(t, ev)
+			if len(rs) < 1 || len(rs) > 2 || !strings.Contains(stderr.String(), "not a regular file") {
+				t.Fatalf("refusal records: %+v %s", rs, &stderr)
+			}
+			for _, r := range rs {
+				if r.Launched || r.LeafCgroup != "" {
+					t.Fatalf("launched: %+v", r)
+				}
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("marker: %v", err)
+			}
+		})
+	}
+}
+
 func TestInvalidCLI(t *testing.T) {
 	for i, args := range [][]string{{}, {"-expect", "bogus", "--", "dummy"}, {"-batch", "missing", "--", "dummy"}, {"-concurrency", "0", "--", "dummy"}} {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {

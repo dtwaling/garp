@@ -18,6 +18,8 @@ import (
 	"time"
 )
 
+const provenanceOpenFlags = syscall.O_NONBLOCK
+
 var scopeSequence atomic.Uint64
 
 type platformRunner struct {

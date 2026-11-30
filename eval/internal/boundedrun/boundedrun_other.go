@@ -9,6 +9,10 @@ import (
 	"time"
 )
 
+// No executions are supported on these platforms. Provenance callers must keep
+// local regular files unchanged, including during open.
+const provenanceOpenFlags = 0
+
 type platformRunner struct{}
 
 func unsupported() error {

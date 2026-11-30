@@ -169,7 +169,17 @@ handoff. Choose private storage for sensitive argv, paths and output.
 
 Cleanup is checked: descendants are killed, leaves depopulated and removed,
 and the scope holder watchdog also reacts to parent death. Runs have finite
-termination grace (default 5s, return bound wall time plus three grace periods).
+termination grace (default 5s, execution/cleanup budget of wall time plus three
+grace periods). This is not a bound on the entire harness call: provenance
+hashing precedes the execution timer, and filesystem I/O (including evidence
+writes) is not cancelable. Binary and input provenance sources must be regular,
+unchanged local files; symlinks to regular files are supported. Directories,
+FIFOs and devices are refused before hashing. On Linux, nonblocking open and a
+descriptor-kind recheck also reject a FIFO/device replacement between the path
+check and read. Regular-file status does not guarantee bounded filesystem I/O
+(e.g. stalled mounts or pseudo-files), nor does it prevent concurrent changes.
+Already-canceled, closed or poisoned runs skip preflight; cancellation/Close
+racing with preflight cannot interrupt a filesystem operation already in progress.
 Termination failure poisons the runner; a lingering scope produces an actionable
 cleanup error rather than permission to continue. Check process status and
 stderr as well as session JSON: a late evidence-close error cannot rewrite the

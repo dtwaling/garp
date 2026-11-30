@@ -138,6 +138,22 @@ func (r *Runner) Run(ctx context.Context, spec Spec) (res Result, err error) {
 			err = errors.Join(err, r.cfg.Evidence.Write(rec, res.Stdout, res.Stderr))
 		}
 	}()
+	// Do not start filesystem preflight for work already refused. This is not
+	// execution admission: Close must not join potentially blocking file I/O.
+	preflight := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.closed || r.poisoned {
+			return fmt.Errorf("%w: runner closed or poisoned", ErrUnavailable)
+		}
+		return nil
+	}
+	if err = preflight(); err != nil {
+		return
+	}
 	launch := spec
 	if !strings.ContainsRune(launch.Binary, '/') {
 		launch.Binary, err = exec.LookPath(launch.Binary)
@@ -156,6 +172,9 @@ func (r *Runner) Run(ctx context.Context, spec Spec) (res Result, err error) {
 		return
 	}
 	for _, path := range spec.Inputs {
+		if err = preflight(); err != nil {
+			return
+		}
 		hash, n, e := FileSHA256(path)
 		if e != nil {
 			err = e

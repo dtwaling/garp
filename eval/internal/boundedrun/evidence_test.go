@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -20,8 +23,30 @@ func TestFileSHA256(t *testing.T) {
 	if err != nil || n != 3 || hash != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
 		t.Fatalf("digest = %s, %d, %v", hash, n, err)
 	}
-	if _, _, err := FileSHA256(p + "missing"); err == nil {
-		t.Fatal("missing file accepted")
+	if _, _, err := FileSHA256(p + "missing"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing file: %v", err)
+	}
+	link := p + "-link"
+	if err := os.Symlink(p, link); err != nil {
+		t.Fatal(err)
+	}
+	if got, size, err := FileSHA256(link); err != nil || got != hash || size != n {
+		t.Fatalf("symlink digest = %s, %d, %v", got, size, err)
+	}
+	paths := []string{filepath.Dir(p)}
+	if runtime.GOOS == "linux" {
+		fifo := p + "-fifo"
+		if out, err := exec.Command("mkfifo", fifo).CombinedOutput(); err != nil {
+			t.Fatalf("mkfifo: %v %s", err, out)
+		}
+		paths = append(paths, fifo, "/dev/zero")
+	}
+	for _, path := range paths {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			if hash, n, err := FileSHA256(path); err == nil || !strings.Contains(err.Error(), "not a regular file") || hash != "" || n != 0 {
+				t.Fatalf("special source = %s, %d, %v", hash, n, err)
+			}
+		})
 	}
 }
 

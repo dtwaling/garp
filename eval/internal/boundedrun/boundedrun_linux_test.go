@@ -421,7 +421,14 @@ func TestRunSetupFailureRefusesBeforeExec(t *testing.T) {
 			spec := helperSpec("marker")
 			marker := filepath.Join(t.TempDir(), "marker")
 			spec.Env = append(spec.Env, "BOUNDED_MARKER="+marker)
+			if mode != "invalid_leaf" {
+				// A missing binary must not mask the preflight admission error.
+				spec.Binary = filepath.Join(t.TempDir(), "missing")
+			}
 			res, err := rn.Run(ctx, spec)
+			if mode != "invalid_leaf" && (res.BinarySHA256 != "" || errors.Is(err, os.ErrNotExist)) {
+				t.Fatalf("refused work reached hashing: %+v %v", res, err)
+			}
 			if res.Launched || err == nil {
 				t.Fatalf("%+v %v", res, err)
 			}
