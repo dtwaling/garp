@@ -46,36 +46,47 @@ func TestScopeSeparation(t *testing.T) {
 }
 func TestSharedMemoryPolicy(t *testing.T) {
 	for _, tt := range []struct {
-		name, caller, scope, limit, group, nestedLimit, nestedGroup string
-		wantErr                                                     bool
+		name, caller, scope, limit, group, nestedLimit, nestedGroup, rootLimit, rootGroup string
+		verifiedRoot                                                                      bool
+		wantErr                                                                           bool
 	}{
-		{"lower_shared_limit", "/app/caller", "/app/runner", "1", "1", "max", "0", true},
-		{"large_shared_limit", "/app/caller", "/app/runner", "18446744073709551615", "1", "max", "0", true},
-		{"unlimited_group", "/app/caller", "/app/runner", "max", "1", "max", "0", false},
-		{"finite_no_group", "/app/caller", "/app/runner", "1", "0", "max", "0", false},
-		{"unlimited_no_group", "/app/caller", "/app/runner", "max", "0", "max", "0", false},
-		{"bad_limit", "/app/caller", "/app/runner", "-1", "0", "max", "0", true},
-		{"overflow_limit", "/app/caller", "/app/runner", "18446744073709551616", "0", "max", "0", true},
-		{"missing_limit", "/app/caller", "/app/runner", "", "0", "max", "0", true},
-		{"bad_group", "/app/caller", "/app/runner", "max", "2", "max", "0", true},
-		{"missing_group", "/app/caller", "/app/runner", "max", "", "max", "0", true},
-		{"unreadable_group", "/app/caller", "/app/runner", "max", "directory", "max", "0", true},
-		{"outer_ancestor", "/app/nested/caller", "/app/nested/runner", "1", "1", "max", "0", true},
-		{"nested_safe", "/app/nested/caller", "/app/nested/runner", "max", "0", "max", "0", false},
-		{"nested_group_outer_limit", "/app/nested/caller", "/app/nested/runner", "1", "0", "max", "1", true},
-		{"nested_group_all_unlimited", "/app/nested/caller", "/app/nested/runner", "max", "0", "max", "1", false},
-		{"outer_group_inner_limit", "/app/nested/caller", "/app/nested/runner", "max", "1", "1", "0", false},
-		{"nonshared_group_outer_limit", "/app/caller", "/app/nested/runner", "1", "0", "max", "1", false},
-		{"scope_boundary", "/application/caller", "/app/runner", "1", "1", "max", "0", false},
-		{"overlap", "/app/caller", "/app/caller/runner", "max", "0", "max", "0", true},
-		{"reverse_overlap", "/app/caller", "/app", "max", "0", "max", "0", true},
-		{"same", "/app/caller", "/app/caller", "max", "0", "max", "0", true},
-		{"gateway", "/app/caller", "/app/hermes-gateway.service/runner", "max", "0", "max", "0", true},
-		{"unclean_scope", "/app/caller", "/app/../runner", "max", "0", "max", "0", true},
+		{"lower_shared_limit", "/app/caller", "/app/runner", "1", "1", "max", "0", "", "", true, true},
+		{"large_shared_limit", "/app/caller", "/app/runner", "18446744073709551615", "1", "max", "0", "", "", true, true},
+		{"unlimited_group", "/app/caller", "/app/runner", "max", "1", "max", "0", "", "", true, false},
+		{"finite_no_group", "/app/caller", "/app/runner", "1", "0", "max", "0", "", "", true, false},
+		{"unlimited_no_group", "/app/caller", "/app/runner", "max", "0", "max", "0", "", "", true, false},
+		{"bad_limit", "/app/caller", "/app/runner", "-1", "0", "max", "0", "", "", true, true},
+		{"overflow_limit", "/app/caller", "/app/runner", "18446744073709551616", "0", "max", "0", "", "", true, true},
+		{"missing_limit", "/app/caller", "/app/runner", "", "0", "max", "0", "", "", true, true},
+		{"bad_group", "/app/caller", "/app/runner", "max", "2", "max", "0", "", "", true, true},
+		{"missing_group", "/app/caller", "/app/runner", "max", "", "max", "0", "", "", true, true},
+		{"unreadable_group", "/app/caller", "/app/runner", "max", "directory", "max", "0", "", "", true, true},
+		{"outer_ancestor", "/app/nested/caller", "/app/nested/runner", "1", "1", "max", "0", "", "", true, true},
+		{"nested_safe", "/app/nested/caller", "/app/nested/runner", "max", "0", "max", "0", "", "", true, false},
+		{"nested_group_outer_limit", "/app/nested/caller", "/app/nested/runner", "1", "0", "max", "1", "", "", true, true},
+		{"nested_group_all_unlimited", "/app/nested/caller", "/app/nested/runner", "max", "0", "max", "1", "", "", true, false},
+		{"outer_group_inner_limit", "/app/nested/caller", "/app/nested/runner", "max", "1", "1", "0", "", "", true, false},
+		{"nonshared_group_outer_limit", "/app/caller", "/app/nested/runner", "1", "0", "max", "1", "", "", true, false},
+		{"scope_boundary", "/application/caller", "/app/runner", "1", "1", "max", "0", "", "", true, false},
+		{"overlap", "/app/caller", "/app/caller/runner", "max", "0", "max", "0", "", "", true, true},
+		{"reverse_overlap", "/app/caller", "/app", "max", "0", "max", "0", "", "", true, true},
+		{"same", "/app/caller", "/app/caller", "max", "0", "max", "0", "", "", true, true},
+		{"gateway", "/app/caller", "/app/hermes-gateway.service/runner", "max", "0", "max", "0", "", "", true, true},
+		{"unclean_scope", "/app/caller", "/app/../runner", "max", "0", "max", "0", "", "", true, true},
+		{"visible_enforcing_root", "/caller", "/runner", "max", "0", "max", "0", "1", "1", true, true},
+		{"visible_enforcing_root_unverified", "/caller", "/runner", "max", "0", "max", "0", "1", "1", false, true},
+		{"nested_shared_group_finite_root", "/app/caller", "/app/runner", "max", "1", "max", "0", "1", "0", true, true},
+		{"root_group_inner_finite", "/app/caller", "/app/runner", "1", "0", "max", "0", "max", "1", true, false},
+		{"root_finite_no_group", "/app/caller", "/app/runner", "max", "0", "max", "0", "1", "0", true, false},
+		{"root_files_missing_unverified", "/app/caller", "/app/runner", "max", "0", "max", "0", "", "", false, true},
+		{"root_files_missing_native_common_path", "/app/caller", "/app/runner", "max", "0", "max", "0", "", "", true, false},
+		{"root_bad_limit", "/app/caller", "/app/runner", "max", "0", "max", "0", "-1", "0", true, true},
+		{"root_bad_group", "/app/caller", "/app/runner", "max", "0", "max", "0", "max", "2", true, true},
+		{"root_unreadable_group", "/app/caller", "/app/runner", "max", "0", "max", "0", "max", "directory", true, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			root := t.TempDir()
-			for dir, controls := range map[string][2]string{"app": {tt.limit, tt.group}, "app/nested": {tt.nestedLimit, tt.nestedGroup}} {
+			for dir, controls := range map[string][2]string{"": {tt.rootLimit, tt.rootGroup}, "app": {tt.limit, tt.group}, "app/nested": {tt.nestedLimit, tt.nestedGroup}} {
 				path := filepath.Join(root, dir)
 				if err := os.MkdirAll(path, 0700); err != nil {
 					t.Fatal(err)
@@ -95,11 +106,92 @@ func TestSharedMemoryPolicy(t *testing.T) {
 					}
 				}
 			}
-			err := checkSharedMemoryPolicy(root, tt.caller, tt.scope)
+			err := checkSharedMemoryPolicy(root, tt.caller, tt.scope, tt.verifiedRoot)
 			if (err != nil) != tt.wantErr || err != nil && !errors.Is(err, ErrUnavailable) {
 				t.Fatalf("admission: %v, want refusal=%v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+// pointRootViewAt redirects the kernel root-view verification at fixture
+// namespace-identity and mount-state files, restoring the real paths on
+// cleanup.
+func pointRootViewAt(t *testing.T, nsTarget, mountinfo string) {
+	t.Helper()
+	dir := t.TempDir()
+	ns, mi := filepath.Join(dir, "self-ns"), filepath.Join(dir, "mountinfo")
+	if nsTarget != "" {
+		if err := os.Symlink(nsTarget, ns); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if mountinfo != "" {
+		if err := os.WriteFile(mi, []byte(mountinfo), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldNS, oldMI := selfCgroupNSPath, mountInfoPath
+	selfCgroupNSPath, mountInfoPath = ns, mi
+	t.Cleanup(func() { selfCgroupNSPath, mountInfoPath = oldNS, oldMI })
+}
+
+func TestUnifiedRootView(t *testing.T) {
+	// The native host's own mount state, including a legacy v1 hierarchy
+	// mounted under the unified root: a non-cgroup2 submount does not mask
+	// unified control files outside its own subtree.
+	const nativeMounts = "37 28 0:31 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:9 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot\n" +
+		"3179 37 0:71 / /sys/fs/cgroup/net_cls rw,relatime shared:2802 - cgroup net_cls rw,net_cls\n"
+	for _, tt := range []struct {
+		name, ns, mountinfo string
+		wantErr             bool
+	}{
+		{"native_complete_with_v1_submount", initCgroupNS, nativeMounts, false},
+		{"native_read_only_mount", initCgroupNS, "37 28 0:31 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw,nsdelegate\n", false},
+		{"namespaced_cgroup_ns", "cgroup:[4026532801]", nativeMounts, true},
+		{"unlinked_ns_identity", "", nativeMounts, true},
+		{"subtree_bind_root", initCgroupNS, "37 28 0:31 /machine.slice/docker-1a2b.scope /sys/fs/cgroup rw,relatime - cgroup2 cgroup2 rw,nsdelegate\n", true},
+		{"no_cgroup2_mount", initCgroupNS, "3179 37 0:71 / /sys/fs/cgroup rw,relatime - cgroup net_cls rw,net_cls\n", true},
+		{"tmpfs_overmount", initCgroupNS, nativeMounts + "515 37 0:22 / /sys/fs/cgroup rw,relatime - tmpfs tmpfs rw\n", true},
+		{"masked_cgroup2_submount", initCgroupNS, nativeMounts + "516 37 0:31 / /sys/fs/cgroup/user.slice rw,relatime - cgroup2 cgroup2 rw\n", true},
+		{"unreadable_mount_state", initCgroupNS, "", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pointRootViewAt(t, tt.ns, tt.mountinfo)
+			err := checkUnifiedRootView()
+			if (err != nil) != tt.wantErr || err != nil && !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("root view: %v, want refusal=%v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestNewRefusesUnverifiedRootView(t *testing.T) {
+	pointRootViewAt(t, initCgroupNS, "37 28 0:31 /machine.slice/docker-1a2b.scope /sys/fs/cgroup rw,relatime - cgroup2 cgroup2 rw,nsdelegate\n")
+	start := time.Now()
+	_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: 50 * time.Millisecond})
+	if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "roots at") {
+		t.Fatalf("truncated root view admitted: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("refusal must precede launcher startup: %s (%v)", elapsed, err)
+	}
+}
+
+func TestRunRefusesUnverifiedRootView(t *testing.T) {
+	rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
+	// A namespaced identity alone must fail the per-execution guard even
+	// though the real mount state remains native.
+	pointRootViewAt(t, "cgroup:[4026532801]", "")
+	marker := filepath.Join(t.TempDir(), "marker")
+	spec := helperSpec("marker")
+	spec.Env = append(spec.Env, "BOUNDED_MARKER="+marker)
+	res, err := rn.Run(context.Background(), spec)
+	if res.Launched || !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "initial namespace") {
+		t.Fatalf("per-execution guard admitted a truncated view: %+v %v", res, err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("marker exists: refused work still launched")
 	}
 }
 

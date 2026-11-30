@@ -86,17 +86,31 @@ before attempting a historical hostile-input negative control.
 
 Sibling placement alone does not exclude a shared ancestor group-OOM kill
 domain. Before the probe and each target launch, admission reads `memory.max`
-and `memory.oom.group` on every non-root common ancestor in the actual
-`/sys/fs/cgroup` hierarchy (not a diagnostic root). A shared group-OOM domain
-with a finite limit at that node or any ancestor above it is refused regardless
-of limit size, even if the group-enabled node itself is unlimited and the
-enforcing ancestor has group OOM disabled. Missing, unreadable or malformed
-controls also fail closed. The unified root has no memory-controller limit.
-The scope budget includes all concurrent leaves plus 32 MiB holder overhead,
-but neither that budget nor a `memory.current` snapshot reserves headroom
-against concurrent sibling use. Placements without a shared group-OOM domain
-at or below a finite enforcing ancestor are admitted, not guarantees against
-global OOM or individual victim selection
+and `memory.oom.group` on every common ancestor in the actual
+`/sys/fs/cgroup` hierarchy (not a diagnostic root), including the visible
+root itself: a finite limit at that node or any ancestor at or above a
+group-enabled domain is refused regardless of limit size, even if the
+group-enabled node itself is unlimited and the enforcing ancestor has group
+OOM disabled. A visible `/` is never assumed to be the unrestricted global
+root: admission first proves from kernel mount and namespace state that
+`/sys/fs/cgroup` presents the complete unified hierarchy -- the initial
+cgroup namespace (a cgroup namespace roots its mount at an interior cgroup
+and hides every ancestor above it, including any enforcing memory policy),
+an effective cgroup2 mount rooted at `/` (not a bind-mounted subtree), and
+no cgroup2 mount masking a subpath. Namespaced, bind-mounted or otherwise
+unprovable presentations fail closed before any scope is created, even when
+their visible policy files read unlimited, because hidden ancestors above a
+truncated root cannot be ruled out by any readable-looking files. On a
+presentation proven complete, the real global root participates in the same
+policy accounting; absent memory-controller limit files there are the native
+common path (the root exposes no memory limits), while missing, unreadable
+or malformed controls on any unverified path also fail closed. Missing,
+unreadable or malformed controls also fail closed on every non-root
+ancestor. The scope budget includes all concurrent leaves plus 32 MiB holder
+overhead, but neither that budget nor a `memory.current` snapshot reserves
+headroom against concurrent sibling use. Placements without a shared
+group-OOM domain at or below a finite enforcing ancestor are admitted, not
+guarantees against global OOM or individual victim selection
 under shared memory pressure. Administrators must keep ancestor policy and
 placement stable during execution; admission cannot atomically lock host policy
 against later changes. The runner never changes shared ancestor policy.
@@ -672,6 +686,17 @@ Timing is informational and omitted from deterministic JSON.
 
 ## Known limitations
 
+- The kill-domain root check fails closed on any cgroup view it cannot prove
+  complete from kernel state: private cgroup namespaces (containers' default
+  on unified hosts), bind-mounted subtrees, and non-cgroup2 effective mounts
+  at `/sys/fs/cgroup` are refused before any scope is created, even when the
+  visible policy files read unlimited. Completeness is proven only from the
+  initial cgroup-namespace identity (fixed nsfs inode, as container tooling
+  also assumes) and the effective cgroup2 mount -- never from the presence or
+  absence of files -- so a kernel that ever renumbered initial-namespace
+  inodes would refuse the native path until that identity is updated. A
+  `cgroupns=host` container exposing the full hierarchy is admitted and
+  evaluated on its real host ancestors.
 - Mechanical kind checks use working-tree extraction; if an extraction change invalidates a gold file's kind label, `make eval` exits 2 until labels are re-judged -- intentional under the frozen-key rule, not a bug.
   Gold files with zero extracted tokens (extraction failures)
   are exempt from the `single` presence check and remain honest misses, so the

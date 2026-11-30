@@ -66,11 +66,93 @@ func separatedScope(caller, scope string) bool {
 	return !contains(caller, scope) && !contains(scope, caller) && !strings.Contains(scope+"/", "/hermes-gateway.service/")
 }
 
+// initCgroupNS identifies the initial cgroup namespace by the fixed nsfs
+// inode every mainline kernel assigns it; container tooling relies on the
+// same stable initial-namespace identities. Any other identity means the
+// process roots its unified hierarchy view at an interior cgroup.
+const initCgroupNS = "cgroup:[4026531835]"
+
+// The root-view verification reads these paths; they are variables only so
+// tests can point the checks at fixture state, mirroring cgroupFSRoot.
+var (
+	mountInfoPath    = "/proc/self/mountinfo"
+	selfCgroupNSPath = "/proc/self/ns/cgroup"
+)
+
+// checkUnifiedRootView proves from kernel mount and namespace state that
+// /sys/fs/cgroup presents the complete unified hierarchy from its real
+// global root. A visible "/" is never assumed to be the unrestricted global
+// root: a cgroup namespace roots its cgroup2 mount at an interior cgroup, so
+// every ancestor above it -- including any enforcing memory policy -- is
+// hidden while the mount still reports root "/", and a bind mount can
+// present an arbitrary subtree the same way. Only the initial cgroup
+// namespace roots cgroup2 mounts at the true global root, so any other
+// namespace identity fails closed, as does mount state that replaces the
+// effective cgroup2 mount at /sys/fs/cgroup or masks a subpath with another
+// cgroup2 mount (non-cgroup2 submounts, such as legacy v1 hierarchies, mask
+// their own subtree only; the ancestor policy reads there fail closed as
+// unreadable). A presentation that cannot be proven complete never reaches
+// policy accounting: no set of readable-looking control files can rule out
+// hidden enforcing ancestors above a truncated root.
+func checkUnifiedRootView() error {
+	target, err := os.Readlink(selfCgroupNSPath)
+	if err != nil {
+		return fmt.Errorf("%w: cgroup namespace identity: %v", ErrUnavailable, err)
+	}
+	if target != initCgroupNS {
+		return fmt.Errorf("%w: cgroup namespace %s is not the initial namespace; the hierarchy above the visible root is hidden", ErrUnavailable, target)
+	}
+	data, err := os.ReadFile(mountInfoPath)
+	if err != nil {
+		return fmt.Errorf("%w: mount state: %v", ErrUnavailable, err)
+	}
+	const unifiedMount = "/sys/fs/cgroup"
+	var effectiveType, effectiveRoot, masked string
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		sep := -1
+		for i, field := range fields {
+			if field == "-" {
+				sep = i
+				break
+			}
+		}
+		if sep < 6 || sep+1 >= len(fields) {
+			continue
+		}
+		root, mountPoint, fstype := fields[3], fields[4], fields[sep+1]
+		if mountPoint == unifiedMount {
+			// The last mount at the unified path is the effective one.
+			effectiveType, effectiveRoot = fstype, root
+			continue
+		}
+		if fstype == "cgroup2" && strings.HasPrefix(mountPoint, unifiedMount+"/") && masked == "" {
+			masked = mountPoint
+		}
+	}
+	if masked != "" {
+		return fmt.Errorf("%w: cgroup2 mount at %s masks unified hierarchy paths", ErrUnavailable, masked)
+	}
+	if effectiveType != "cgroup2" {
+		return fmt.Errorf("%w: effective mount at %s is %q, not cgroup2", ErrUnavailable, unifiedMount, effectiveType)
+	}
+	if effectiveRoot != "/" {
+		return fmt.Errorf("%w: cgroup2 mount at %s roots at %q, not the complete hierarchy", ErrUnavailable, unifiedMount, effectiveRoot)
+	}
+	return nil
+}
+
 // checkSharedMemoryPolicy rejects shared group-OOM domains with a finite limit
 // at or above them: the scope's concurrency budget plus holder allowance cannot reserve
-// headroom against concurrent sibling usage. The unified hierarchy root has no
-// memory controller limits; all non-root common ancestors must be readable.
-func checkSharedMemoryPolicy(root, caller, scope string) error {
+// headroom against concurrent sibling usage. Every common ancestor participates,
+// including the visible root: its policy files are accounted like any other
+// shared ancestor, and absent memory-controller files at the root prove
+// nothing unless verifiedGlobalRoot reports that checkUnifiedRootView proved
+// this root is the real global hierarchy root -- the native common path where
+// the real root exposes no memory-controller limit files. On unverified paths,
+// missing, unreadable or malformed controls fail closed, because hidden
+// ancestors above a truncated or namespaced root cannot be ruled out.
+func checkSharedMemoryPolicy(root, caller, scope string, verifiedGlobalRoot bool) error {
 	for _, path := range []string{caller, scope} {
 		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 			return fmt.Errorf("%w: invalid cgroup path %q", ErrUnavailable, path)
@@ -80,40 +162,61 @@ func checkSharedMemoryPolicy(root, caller, scope string) error {
 		return fmt.Errorf("%w: refusing scope kill-domain overlap: caller=%s scope=%s", ErrUnavailable, caller, scope)
 	}
 	var sharedGroup string
-	for ancestor := filepath.Dir(scope); ancestor != "/"; ancestor = filepath.Dir(ancestor) {
-		if caller != ancestor && !strings.HasPrefix(caller, ancestor+"/") {
-			continue
-		}
-		policy := make(map[string]string, 2)
-		for _, name := range []string{"memory.max", "memory.oom.group"} {
-			data, err := os.ReadFile(filepath.Join(root, ancestor, name))
-			if err != nil {
-				return fmt.Errorf("%w: shared ancestor %s: %v", ErrUnavailable, ancestor, err)
+	for ancestor := filepath.Dir(scope); ; ancestor = filepath.Dir(ancestor) {
+		if ancestor == "/" || caller == ancestor || strings.HasPrefix(caller, ancestor+"/") {
+			policy := make(map[string]string, 2)
+			for _, name := range []string{"memory.max", "memory.oom.group"} {
+				data, err := os.ReadFile(filepath.Join(root, ancestor, name))
+				if err != nil {
+					if ancestor == "/" && errors.Is(err, os.ErrNotExist) {
+						if !verifiedGlobalRoot {
+							return fmt.Errorf("%w: visible root has no readable %s: an unverified hierarchy presentation cannot rule out hidden enforcing ancestors", ErrUnavailable, name)
+						}
+						// The native common path: a verified global root
+						// without memory-controller limit files is the
+						// absence of root enforcement, not an unknown policy.
+						continue
+					}
+					return fmt.Errorf("%w: shared ancestor %s: %v", ErrUnavailable, ancestor, err)
+				}
+				policy[name] = strings.TrimSpace(string(data))
 			}
-			policy[name] = strings.TrimSpace(string(data))
-		}
-		limit, group := policy["memory.max"], policy["memory.oom.group"]
-		if limit != "max" {
-			if _, err := strconv.ParseUint(limit, 10, 64); err != nil || strings.HasPrefix(limit, "+") {
-				return fmt.Errorf("%w: shared ancestor %s: malformed memory.max %q", ErrUnavailable, ancestor, limit)
+			limit, limitPresent := policy["memory.max"]
+			if !limitPresent {
+				limit = "max"
+			}
+			group, groupPresent := policy["memory.oom.group"]
+			if !groupPresent {
+				group = "0"
+			}
+			if limit != "max" {
+				if _, err := strconv.ParseUint(limit, 10, 64); err != nil || strings.HasPrefix(limit, "+") {
+					return fmt.Errorf("%w: shared ancestor %s: malformed memory.max %q", ErrUnavailable, ancestor, limit)
+				}
+			}
+			if group != "0" && group != "1" {
+				return fmt.Errorf("%w: shared ancestor %s: malformed memory.oom.group %q", ErrUnavailable, ancestor, group)
+			}
+			// An OOM at an enforcing ancestor can select a group-enabled
+			// descendant even when that descendant's own memory.max is unlimited.
+			if group == "1" {
+				sharedGroup = ancestor
+			}
+			if limit != "max" && sharedGroup != "" {
+				return fmt.Errorf("%w: shared ancestor %s has finite memory.max=%s at or above memory.oom.group=1 domain %s", ErrUnavailable, ancestor, limit, sharedGroup)
 			}
 		}
-		if group != "0" && group != "1" {
-			return fmt.Errorf("%w: shared ancestor %s: malformed memory.oom.group %q", ErrUnavailable, ancestor, group)
-		}
-		// An OOM at an enforcing ancestor can select a group-enabled
-		// descendant even when that descendant's own memory.max is unlimited.
-		if group == "1" {
-			sharedGroup = ancestor
-		}
-		if limit != "max" && sharedGroup != "" {
-			return fmt.Errorf("%w: shared ancestor %s has finite memory.max=%s at or above memory.oom.group=1 domain %s", ErrUnavailable, ancestor, limit, sharedGroup)
+		if ancestor == "/" {
+			break
 		}
 	}
 	return nil
 }
 
 func checkActualMemoryPolicy(scope string) error {
+	if err := checkUnifiedRootView(); err != nil {
+		return err
+	}
 	data, err := os.ReadFile("/proc/self/cgroup")
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrUnavailable, err)
@@ -122,7 +225,7 @@ func checkActualMemoryPolicy(scope string) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
-	return checkSharedMemoryPolicy("/sys/fs/cgroup", caller, scope)
+	return checkSharedMemoryPolicy("/sys/fs/cgroup", caller, scope, true)
 }
 
 // The holder uses only shell builtins, retains stdin until EOF, and kills its
@@ -146,6 +249,13 @@ func newPlatform(cfg Config) (b *platformRunner, err error) {
 	caller, err := parseUnifiedCgroupPath(data)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	// Refuse an unprovable hierarchy presentation before any launcher process
+	// or unit exists: a truncated root view would otherwise spawn a delegated
+	// scope only to be refused -- and torn down -- once holder identity
+	// arrives.
+	if err := checkUnifiedRootView(); err != nil {
+		return nil, err
 	}
 	b = &platformRunner{unit: fmt.Sprintf("garp-boundedrun-%d-%d.scope", os.Getpid(), scopeSequence.Add(1))}
 	input, w, err := os.Pipe()
