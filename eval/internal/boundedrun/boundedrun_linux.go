@@ -51,6 +51,59 @@ func separatedScope(caller, scope string) bool {
 	return !contains(caller, scope) && !contains(scope, caller) && !strings.Contains(scope+"/", "/hermes-gateway.service/")
 }
 
+// checkSharedMemoryPolicy rejects finite shared group-OOM domains regardless of
+// their size: the scope's concurrency budget plus holder allowance cannot reserve
+// headroom against concurrent sibling usage. The unified hierarchy root has no
+// memory controller limits; all non-root common ancestors must be readable.
+func checkSharedMemoryPolicy(root, caller, scope string) error {
+	for _, path := range []string{caller, scope} {
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+			return fmt.Errorf("%w: invalid cgroup path %q", ErrUnavailable, path)
+		}
+	}
+	if !separatedScope(caller, scope) {
+		return fmt.Errorf("%w: refusing scope kill-domain overlap: caller=%s scope=%s", ErrUnavailable, caller, scope)
+	}
+	for ancestor := filepath.Dir(scope); ancestor != "/"; ancestor = filepath.Dir(ancestor) {
+		if caller != ancestor && !strings.HasPrefix(caller, ancestor+"/") {
+			continue
+		}
+		policy := make(map[string]string, 2)
+		for _, name := range []string{"memory.max", "memory.oom.group"} {
+			data, err := os.ReadFile(filepath.Join(root, ancestor, name))
+			if err != nil {
+				return fmt.Errorf("%w: shared ancestor %s: %v", ErrUnavailable, ancestor, err)
+			}
+			policy[name] = strings.TrimSpace(string(data))
+		}
+		limit, group := policy["memory.max"], policy["memory.oom.group"]
+		if limit != "max" {
+			if _, err := strconv.ParseUint(limit, 10, 64); err != nil || strings.HasPrefix(limit, "+") {
+				return fmt.Errorf("%w: shared ancestor %s: malformed memory.max %q", ErrUnavailable, ancestor, limit)
+			}
+		}
+		if group != "0" && group != "1" {
+			return fmt.Errorf("%w: shared ancestor %s: malformed memory.oom.group %q", ErrUnavailable, ancestor, group)
+		}
+		if limit != "max" && group == "1" {
+			return fmt.Errorf("%w: shared ancestor %s has finite memory.max=%s and memory.oom.group=1", ErrUnavailable, ancestor, limit)
+		}
+	}
+	return nil
+}
+
+func checkActualMemoryPolicy(scope string) error {
+	data, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	caller, err := parseUnifiedCgroupPath(data)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	return checkSharedMemoryPolicy("/sys/fs/cgroup", caller, scope)
+}
+
 // The holder uses only shell builtins, retains stdin until EOF, and kills its
 // own scope on parent death. Its actual kernel path, never CgroupRoot, drives
 // cleanup even when a diagnostic root intentionally prevents initialization.
@@ -141,6 +194,9 @@ func newPlatform(cfg Config) (b *platformRunner, err error) {
 		}
 		// Use the actual path for cleanup checks, even if the test root is invalid.
 		b.dir = id.path
+		if err = checkActualMemoryPolicy(scope); err != nil {
+			return b, err
+		}
 		root := filepath.Join(cfg.CgroupRoot, scope)
 		if err = os.Mkdir(filepath.Join(root, "holder"), 0755); err != nil {
 			return b, err
@@ -362,7 +418,7 @@ func (b *platformRunner) run(ctx context.Context, r *Runner, spec Spec, seq uint
 		err = fmt.Errorf("%w: runner closed or poisoned", ErrUnavailable)
 	} else if ctx.Err() != nil {
 		err = ctx.Err()
-	} else {
+	} else if err = checkActualMemoryPolicy(strings.TrimPrefix(b.dir, "/sys/fs/cgroup")); err == nil {
 		err = startInLeaf(cmd, leaf)
 	}
 	r.mu.Unlock()

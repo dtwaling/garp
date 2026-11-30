@@ -43,6 +43,61 @@ func TestScopeSeparation(t *testing.T) {
 		}
 	}
 }
+func TestSharedMemoryPolicy(t *testing.T) {
+	for _, tt := range []struct {
+		name, caller, scope, limit, group string
+		wantErr                           bool
+	}{
+		{"lower_shared_limit", "/app/caller", "/app/runner", "1", "1", true},
+		{"large_shared_limit", "/app/caller", "/app/runner", "18446744073709551615", "1", true},
+		{"unlimited_group", "/app/caller", "/app/runner", "max", "1", false},
+		{"finite_no_group", "/app/caller", "/app/runner", "1", "0", false},
+		{"unlimited_no_group", "/app/caller", "/app/runner", "max", "0", false},
+		{"bad_limit", "/app/caller", "/app/runner", "-1", "0", true},
+		{"overflow_limit", "/app/caller", "/app/runner", "18446744073709551616", "0", true},
+		{"missing_limit", "/app/caller", "/app/runner", "", "0", true},
+		{"bad_group", "/app/caller", "/app/runner", "max", "2", true},
+		{"missing_group", "/app/caller", "/app/runner", "max", "", true},
+		{"unreadable_group", "/app/caller", "/app/runner", "max", "directory", true},
+		{"outer_ancestor", "/app/nested/caller", "/app/nested/runner", "1", "1", true},
+		{"nested_safe", "/app/nested/caller", "/app/nested/runner", "max", "0", false},
+		{"scope_boundary", "/application/caller", "/app/runner", "1", "1", false},
+		{"overlap", "/app/caller", "/app/caller/runner", "max", "0", true},
+		{"reverse_overlap", "/app/caller", "/app", "max", "0", true},
+		{"same", "/app/caller", "/app/caller", "max", "0", true},
+		{"gateway", "/app/caller", "/app/hermes-gateway.service/runner", "max", "0", true},
+		{"unclean_scope", "/app/caller", "/app/../runner", "max", "0", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			for dir, controls := range map[string][2]string{"app": {tt.limit, tt.group}, "app/nested": {"max", "0"}} {
+				path := filepath.Join(root, dir)
+				if err := os.MkdirAll(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+				for i, name := range []string{"memory.max", "memory.oom.group"} {
+					if controls[i] == "" {
+						continue
+					}
+					var err error
+					if controls[i] == "directory" {
+						err = os.Mkdir(filepath.Join(path, name), 0700)
+					} else {
+						err = os.WriteFile(filepath.Join(path, name), []byte(controls[i]+"\n"), 0600)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			err := checkSharedMemoryPolicy(root, tt.caller, tt.scope)
+			if (err != nil) != tt.wantErr || err != nil && !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("admission: %v, want refusal=%v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func assertDescendantGone(t *testing.T, output []byte) {
 	t.Helper()
 	pid, err := strconv.Atoi(strings.TrimSpace(string(output)))

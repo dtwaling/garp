@@ -84,6 +84,20 @@ unit tests remain available without claiming a sandbox. For acceptance use
 missing live containment must fail, not skip. Pass synthetic isolation tests
 before attempting a historical hostile-input negative control.
 
+Sibling placement alone does not exclude a shared ancestor group-OOM kill
+domain. Before the probe and each target launch, admission reads `memory.max`
+and `memory.oom.group` on every non-root common ancestor in the actual
+`/sys/fs/cgroup` hierarchy (not a diagnostic root). A finite limit with group
+OOM enabled is refused regardless of its size; missing, unreadable or malformed
+controls also fail closed. The unified root has no memory-controller limit.
+The scope budget includes all concurrent leaves plus 32 MiB holder overhead,
+but neither that budget nor a `memory.current` snapshot reserves headroom
+against concurrent sibling use. Unlimited shared limits or group OOM disabled
+are admitted, not guarantees against global OOM or individual victim selection
+under shared memory pressure. Administrators must keep ancestor policy and
+placement stable during execution; admission cannot atomically lock host policy
+against later changes. The runner never changes shared ancestor policy.
+
 The **initial proposed engineering defaults, not measured acceptance results**,
 are 512 MiB memory, zero swap, 32 tasks (processes and threads), 1 CPU,
 30 seconds wall time, 8 MiB stdout and 1 MiB stderr per execution. Swap is
