@@ -179,12 +179,12 @@ func (r *Runner) Run(ctx context.Context, spec Spec) (res Result, err error) {
 		if err = preflight(); err != nil {
 			return
 		}
-		// The launched process reads relative inputs from Spec.Dir, so hash
-		// the file there rather than the harness cwd. Joining an empty Dir
-		// keeps the supplied cwd-relative behavior unchanged.
+		// Prefix the working directory without lexical cleanup: symlink/..
+		// must traverse the filesystem just as the unchanged input argv does.
+		// Empty Dir and absolute inputs already have the correct base.
 		hashPath := path
-		if !filepath.IsAbs(hashPath) {
-			hashPath = filepath.Join(spec.Dir, hashPath)
+		if spec.Dir != "" && !filepath.IsAbs(hashPath) {
+			hashPath = spec.Dir + string(filepath.Separator) + hashPath
 		}
 		hash, n, e := FileSHA256(hashPath)
 		if e != nil {

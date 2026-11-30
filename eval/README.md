@@ -224,10 +224,14 @@ bound on the entire harness call: provenance hashing precedes the execution
 timer, and filesystem I/O (including evidence
 writes) is not cancelable. Binary and input provenance sources must be regular,
 unchanged local files; symlinks to regular files are supported. Relative
-binary and fixture paths resolve against the entry's `dir` (the launched
-process's working directory) before hashing, never the harness cwd; an empty
-`dir` keeps harness-cwd behavior. Evidence keeps the supplied path spelling
-and records the `dir` it resolved against. Directories,
+fixture paths use the entry's `dir` (the launched process's working directory)
+without lexical cleanup: directory symlinks followed by `..` retain filesystem
+traversal semantics, as in the unchanged command arguments. An empty `dir`
+keeps harness-cwd behavior; absolute fixtures are unchanged. Binary resolution
+is distinct: bare names use the harness PATH, while relative binary paths are
+lexically joined to `dir` and made absolute; that same resolved path is both
+hashed and launched. Evidence keeps the supplied path spelling and records
+`dir`. Directories,
 FIFOs and devices are refused before hashing. On Linux, nonblocking open and a
 descriptor-kind recheck also reject a FIFO/device replacement between the path
 check and read. Regular-file status does not guarantee bounded filesystem I/O

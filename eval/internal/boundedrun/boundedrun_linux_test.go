@@ -366,11 +366,22 @@ func TestRunInputDigests(t *testing.T) {
 	if err := os.Mkdir(target, 0700); err != nil {
 		t.Fatal(err)
 	}
+	external := t.TempDir()
+	child := filepath.Join(external, "child")
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{base, target} {
+		if err := os.Symlink(child, filepath.Join(dir, "jump")); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, f := range []struct{ path, text string }{
 		{filepath.Join(base, "tool"), "#!/bin/sh\nprintf 'cwd-copy'\n"},
 		{filepath.Join(target, "tool"), "#!/bin/sh\nprintf 'target-copy'\n"},
 		{filepath.Join(base, "fixture"), "harness"},
 		{filepath.Join(target, "fixture"), "target"},
+		{filepath.Join(external, "fixture"), "symlink-parent"},
 		{filepath.Join(target, "only-target"), "exclusive"},
 		{filepath.Join(base, "special"), "regular"},
 	} {
@@ -392,6 +403,9 @@ func TestRunInputDigests(t *testing.T) {
 		{"relative_absolute_dir", "fixture", target, filepath.Join(target, "fixture"), false},
 		{"relative_relative_dir", "fixture", "target", filepath.Join(target, "fixture"), false},
 		{"relative_empty_dir", "fixture", "", filepath.Join(base, "fixture"), false},
+		{"symlink_parent_absolute_dir", "jump/../fixture", target, filepath.Join(external, "fixture"), false},
+		{"symlink_parent_relative_dir", "jump/../fixture", "target", filepath.Join(external, "fixture"), false},
+		{"symlink_parent_empty_dir", "jump/../fixture", "", filepath.Join(external, "fixture"), false},
 		{"absolute_input_other_dir", filepath.Join(base, "fixture"), target, filepath.Join(base, "fixture"), false},
 		{"target_only_file", "only-target", target, filepath.Join(target, "only-target"), false},
 		{"special_refusal_resolved_in_dir", "special", target, "", true},
