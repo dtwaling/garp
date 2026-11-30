@@ -684,6 +684,130 @@ func TestNewSetupDiagnostics(t *testing.T) {
 			t.Fatalf("unresponsive systemctl teardown not finite: %s (%v)", elapsed, err)
 		}
 	})
+	t.Run("unit_stop_writer_bounded", func(t *testing.T) {
+		// A systemctl client that exits while a grandchild inherits its
+		// output pipes must not hold the cleanup window open: the stop
+		// invocation is force-closed at its output-join bound and the
+		// teardown still finishes within the overall budget.
+		fakeDir := t.TempDir()
+		marker := filepath.Join(t.TempDir(), "writer-pid")
+		script := "#!/bin/sh\n" +
+			"if [ \"$2\" = stop ]; then\n" +
+			"/bin/sleep 30 &\n" +
+			"echo $! > '" + marker + "'\n" +
+			"exit 0\n" +
+			"fi\n" +
+			"echo not-found\n" +
+			"echo inactive\n"
+		if err := os.WriteFile(filepath.Join(fakeDir, "systemctl"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", fakeDir)
+		launcher := newFakeLauncher(t, "echo 'writer sentinel' >&2\nexit 42\n")
+		start := time.Now()
+		_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: grace, SystemdRun: launcher})
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatal(err)
+		}
+		if strings.Contains(err.Error(), "not verified stopped") {
+			t.Fatalf("unit verified gone but reported as teardown failure: %v", err)
+		}
+		if elapsed >= 5*grace {
+			t.Fatalf("inherited writer extended cleanup: %s (%v)", elapsed, err)
+		}
+		data, rerr := os.ReadFile(marker)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		pid, perr := strconv.Atoi(strings.TrimSpace(string(data)))
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		if kerr := syscall.Kill(pid, syscall.SIGKILL); kerr != nil {
+			t.Fatal(kerr)
+		}
+		assertDescendantGone(t, data)
+	})
+	t.Run("unit_stop_failed_populated_reported", func(t *testing.T) {
+		// A failed unit state is not proof of emptiness: when the unit's
+		// control group still reports processes, teardown is an explicit
+		// failure carrying the observed state, emptiness evidence and
+		// stop evidence, never a silent pass on failed.
+		cgRoot := t.TempDir()
+		unitCgroup := "/probe.slice/failed-populated.scope"
+		if err := os.MkdirAll(filepath.Join(cgRoot, unitCgroup), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cgRoot, unitCgroup, "cgroup.events"), []byte("populated 1\nfrozen 0\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		oldRoot := cgroupFSRoot
+		cgroupFSRoot = cgRoot
+		t.Cleanup(func() { cgroupFSRoot = oldRoot })
+		fakeDir := t.TempDir()
+		script := "#!/bin/sh\n" +
+			"if [ \"$2\" = stop ]; then echo 'Failed to stop: injected unit failure' >&2\nexit 1\nfi\n" +
+			"if [ \"$4\" = --property=ControlGroup ]; then echo '" + unitCgroup + "'\nexit 0\nfi\n" +
+			"echo loaded\n" +
+			"echo failed\n"
+		if err := os.WriteFile(filepath.Join(fakeDir, "systemctl"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", fakeDir)
+		launcher := newFakeLauncher(t, "echo 'failed-state sentinel' >&2\nexit 42\n")
+		start := time.Now()
+		_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: grace, SystemdRun: launcher})
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"not verified stopped", "state loaded/failed", "processes not proven empty", "cgroup.events reports processes remain", "injected unit failure", "exit status 42"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("failed-state teardown missing %q: %v", want, err)
+			}
+		}
+		if elapsed >= 5*grace {
+			t.Fatalf("failed-state teardown not finite: %s (%v)", elapsed, err)
+		}
+	})
+	t.Run("unit_stop_failed_empty_verified", func(t *testing.T) {
+		// Control: a failed unit whose control group the kernel reports
+		// empty is gone, so failed state backed by the populated counter
+		// does not fail the teardown.
+		cgRoot := t.TempDir()
+		unitCgroup := "/probe.slice/failed-empty.scope"
+		if err := os.MkdirAll(filepath.Join(cgRoot, unitCgroup), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cgRoot, unitCgroup, "cgroup.events"), []byte("populated 0\nfrozen 0\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		oldRoot := cgroupFSRoot
+		cgroupFSRoot = cgRoot
+		t.Cleanup(func() { cgroupFSRoot = oldRoot })
+		fakeDir := t.TempDir()
+		script := "#!/bin/sh\n" +
+			"if [ \"$2\" = stop ]; then exit 0\nfi\n" +
+			"if [ \"$4\" = --property=ControlGroup ]; then echo '" + unitCgroup + "'\nexit 0\nfi\n" +
+			"echo loaded\n" +
+			"echo failed\n"
+		if err := os.WriteFile(filepath.Join(fakeDir, "systemctl"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", fakeDir)
+		launcher := newFakeLauncher(t, "echo 'failed-empty sentinel' >&2\nexit 42\n")
+		_, err := New(Config{Profile: DefaultProfile(), Concurrency: 1, Grace: grace, SystemdRun: launcher})
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatal(err)
+		}
+		if !strings.Contains(err.Error(), "failed-empty sentinel") {
+			t.Fatalf("setup error missing sentinel: %v", err)
+		}
+		if strings.Contains(err.Error(), "not verified stopped") {
+			t.Fatalf("kernel-proven empty failed unit reported as teardown failure: %v", err)
+		}
+	})
 	t.Run("live_backend_close_clean", func(t *testing.T) {
 		rn := requireOrSkipLinuxBackend(t, Config{Profile: DefaultProfile(), Concurrency: 1})
 		unit := rn.Summary().ScopeUnit

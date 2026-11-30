@@ -413,20 +413,37 @@ func (b *platformRunner) terminateLauncher(join time.Duration) error {
 }
 
 // unitStoppedStates reports whether a systemctl show LoadState/ActiveState
-// pair proves the named unit holds no processes: a unit that is not found
-// (never loaded, or an unloaded transient), inactive, or failed is gone.
+// pair alone proves the named unit holds no processes: a unit that is not
+// found (never loaded, or an unloaded transient) or inactive is gone. A
+// failed unit is deliberately not accepted here: systemd moves a scope to
+// failed while its processes remain when they survive termination, so a
+// failed state requires the separate process-emptiness proof in
+// unitProcessesEmpty before it can count as stopped.
 func unitStoppedStates(load, active string) bool {
-	return load == "not-found" || active == "inactive" || active == "failed"
+	return load == "not-found" || active == "inactive"
 }
 
-// runUserSystemctl runs one bounded systemctl --user invocation and returns its
-// combined output. Deadline expiry is reported instead of waited out: killing
-// the client cannot abort a manager-side stop, so callers verify afterwards.
+// systemctlOutputJoinCap caps the WaitDelay granted to a systemctl client to
+// close its output pipes after the client exits or its deadline kills it.
+// Without a WaitDelay, Cmd.Wait blocks on output-pipe EOF, so a grandchild
+// that inherited the pipes and keeps them open would delay the cleanup
+// window indefinitely past the deadline.
+const systemctlOutputJoinCap = 250 * time.Millisecond
+
+// runUserSystemctl runs one bounded systemctl --user invocation and returns
+// its combined output. The bound covers the whole invocation lifecycle, not
+// only the client process: the deadline kills the client and a WaitDelay
+// (the timeout, capped at systemctlOutputJoinCap) then force-closes its
+// output pipes, so inherited writers cannot extend the window. Deadline or
+// join expiry is reported instead of waited out: killing the client cannot
+// abort a manager-side stop, so callers verify afterwards.
 func runUserSystemctl(timeout time.Duration, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "systemctl", append([]string{"--user"}, args...)...).CombinedOutput()
-	if ctx.Err() != nil {
+	cmd := exec.CommandContext(ctx, "systemctl", append([]string{"--user"}, args...)...)
+	cmd.WaitDelay = min(timeout, systemctlOutputJoinCap)
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay) {
 		return string(out), fmt.Errorf("systemctl --user %s did not finish within %s", strings.Join(args, " "), timeout)
 	}
 	return string(out), err
@@ -440,6 +457,36 @@ func capSystemctlOutput(text string) string {
 	return text
 }
 
+// cgroupFSRoot is the unified cgroup v2 mount used for unit process-emptiness
+// proofs. It is a variable only so tests can point it at fixture directories.
+var cgroupFSRoot = "/sys/fs/cgroup"
+
+// unitProcessesEmpty proves whether the named unit's control group holds no
+// processes, reading the kernel's cgroup.events populated counter through the
+// unit's reported ControlGroup path. This is the evidence a failed unit state
+// cannot supply, so a failed state is only accepted with this proof in hand.
+func unitProcessesEmpty(timeout time.Duration, unit string) (bool, error) {
+	out, err := runUserSystemctl(timeout, "show", unit, "--property=ControlGroup", "--value")
+	if err != nil {
+		return false, fmt.Errorf("control group query: %v %s", err, capSystemctlOutput(out))
+	}
+	path := strings.TrimSpace(out)
+	if path == "" {
+		return false, errors.New("unit reported no control group")
+	}
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return false, fmt.Errorf("invalid control group path %q", path)
+	}
+	m, err := readCounters(filepath.Join(cgroupFSRoot, path), "cgroup.events")
+	if err != nil {
+		return false, fmt.Errorf("cgroup.events: %v", err)
+	}
+	if v, ok := m["populated"]; ok {
+		return v == 0, nil
+	}
+	return false, errors.New("cgroup.events missing populated counter")
+}
+
 // stopGeneratedUnit performs the bounded, checked teardown of the transient
 // scope unit this runner itself named at construction. It runs only when
 // initialization failed before holder identity existed, so no cgroup directory
@@ -447,15 +494,19 @@ func capSystemctlOutput(text string) string {
 // never holder output, and stopping exactly that unit can never target the
 // caller or shared cgroup domains. systemd documents that stop fails when a
 // unit is not loaded, so the stop exit status alone decides nothing: a bounded
-// verification of the unit's LoadState/ActiveState decides, treating units
-// that are not found, inactive or failed as gone, and anything else --
-// including a state that cannot be queried within the bound -- as an explicit
-// reported failure rather than hidden.
+// verification of the unit's LoadState/ActiveState decides, treating a unit
+// that is not found or inactive as gone. A failed unit is not itself proof of
+// emptiness -- systemd moves a scope to failed while its processes remain
+// when they survive termination -- so a failed state is accepted only after
+// the kernel's cgroup.events populated counter proves the unit's control
+// group empty. Anything else -- including a state that cannot be queried
+// within the bound -- is an explicit reported failure carrying the observed
+// state, emptiness evidence and stop evidence rather than hidden.
 func (b *platformRunner) stopGeneratedUnit(stopBudget, verifyBudget time.Duration) error {
 	stopOut, stopErr := runUserSystemctl(stopBudget, "stop", b.unit)
 	deadline := time.Now().Add(verifyBudget)
 	var load, active, stateOut string
-	var stateErr error
+	var stateErr, emptyErr error
 	for {
 		stateOut, stateErr = runUserSystemctl(max(time.Duration(0), time.Until(deadline)), "show", b.unit, "--property=LoadState", "--property=ActiveState", "--value")
 		if stateErr == nil {
@@ -463,6 +514,16 @@ func (b *platformRunner) stopGeneratedUnit(stopBudget, verifyBudget time.Duratio
 				load, active = lines[0], lines[1]
 				if unitStoppedStates(load, active) {
 					return nil
+				}
+				if active == "failed" {
+					empty, err := unitProcessesEmpty(max(time.Duration(0), time.Until(deadline)), b.unit)
+					if err == nil && empty {
+						return nil
+					}
+					if err == nil {
+						err = errors.New("cgroup.events reports processes remain")
+					}
+					emptyErr = err
 				}
 			}
 		}
@@ -479,6 +540,9 @@ func (b *platformRunner) stopGeneratedUnit(stopBudget, verifyBudget time.Duratio
 	}
 	if stateErr != nil {
 		parts = append(parts, fmt.Sprintf("state query: %v %s", stateErr, capSystemctlOutput(stateOut)))
+	}
+	if emptyErr != nil {
+		parts = append(parts, fmt.Sprintf("processes not proven empty: %v", emptyErr))
 	}
 	if stopErr != nil {
 		parts = append(parts, fmt.Sprintf("stop: %v %s", stopErr, capSystemctlOutput(stopOut)))

@@ -208,10 +208,18 @@ exists, no cgroup directory is known to watch, so the runner issues a bounded
 `systemctl --user stop` of exactly the transient unit name it generated at
 construction -- never a holder-supplied identity, so the stop can only ever
 target that one unit -- and verifies the unit's LoadState/ActiveState with a
-bounded query. systemd documents that `stop` fails when a unit is not loaded,
-so the stop exit status alone decides nothing: a unit that is not found,
-inactive or failed is gone, and any other or unverifiable state is reported
-with the observed state and stop evidence instead of hidden. This is not a
+bounded query. Every systemctl invocation is bounded across its whole
+lifecycle, not just its client process: the deadline kills the client and an
+output-join bound (the deadline, capped at 250ms) then force-closes its output
+pipes, so a grandchild that inherited the pipes and keeps them open cannot
+extend the cleanup window. systemd documents that `stop` fails when a unit is
+not loaded, so the stop exit status alone decides nothing: a unit that is not
+found or inactive is gone, and a failed unit is accepted only after the
+kernel's cgroup.events populated counter proves its control group holds no
+processes (systemd moves a scope to failed while its processes remain when
+they survive termination). Any other or unverifiable state is reported with
+the observed state, emptiness evidence and stop evidence instead of hidden.
+This is not a
 bound on the entire harness call: provenance hashing precedes the execution
 timer, and filesystem I/O (including evidence
 writes) is not cancelable. Binary and input provenance sources must be regular,
